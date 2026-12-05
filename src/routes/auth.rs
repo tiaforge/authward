@@ -30,8 +30,34 @@ use crate::state::AppState;
 use crate::templates::ErrorPage;
 
 const SESSION_COOKIE_NAME: &str = "authward_session";
-const FLOW_COOKIE_NAME: &str = "authward_flow";
+/// Flow cookie name over https. The `__Host-` prefix makes browsers refuse
+/// the cookie unless it is `Secure`, `Path=/` and has no `Domain` — so a
+/// sibling app on the same base domain can't plant one with
+/// `Domain=.example.com`. Without that guarantee an attacker could copy a
+/// valid flow cookie out of their own browser (it's opaque ciphertext, but
+/// nothing ties it to a browser), plant it on a victim, and send the victim
+/// to `/callback` with the attacker's `code`/`state`: login CSRF, signing
+/// the victim into the attacker's account.
+const FLOW_COOKIE_NAME_SECURE: &str = "__Host-authward_flow";
+/// Flow cookie name for the plain-http (dev) case only, where a `__Host-`
+/// cookie can't be set at all (it requires `Secure`).
+const FLOW_COOKIE_NAME_INSECURE: &str = "authward_flow";
 const FLOW_COOKIE_MAX_AGE_MINUTES: i64 = 10;
+
+/// The flow cookie's name for this request: `__Host-authward_flow` whenever
+/// cookies are `Secure` (https), plain `authward_flow` only for plain http.
+/// Used both when setting the cookie (`start_authorization`) and when
+/// reading and removing it (`callback`), so a cookie under the other name —
+/// in particular a planted, domain-wide `authward_flow` on an https
+/// deployment — is simply never looked at. (`PrivateCookieJar` also binds
+/// the name into the encryption, so a value can't be moved between names.)
+fn flow_cookie_name(headers: &HeaderMap) -> &'static str {
+    if cookies_should_be_secure(headers) {
+        FLOW_COOKIE_NAME_SECURE
+    } else {
+        FLOW_COOKIE_NAME_INSECURE
+    }
+}
 
 #[derive(Deserialize)]
 pub struct LoginParams {
@@ -413,7 +439,9 @@ async fn start_authorization(
         }
     };
 
-    let flow_cookie = Cookie::build((FLOW_COOKIE_NAME, flow_json))
+    // Host-only (no `Domain`), `Path=/` and — over https — `Secure`: all
+    // three are required by the `__Host-` prefix `flow_cookie_name` picks.
+    let flow_cookie = Cookie::build((flow_cookie_name(headers), flow_json))
         .path("/")
         .http_only(true)
         .secure(cookies_should_be_secure(headers))
@@ -435,14 +463,23 @@ pub async fn callback(
         return response;
     }
 
-    let Some(flow_cookie) = jar.get(FLOW_COOKIE_NAME) else {
+    let flow_cookie_name = flow_cookie_name(&headers);
+    let Some(flow_cookie) = jar.get(flow_cookie_name) else {
         return error_page(
             StatusCode::BAD_REQUEST,
             "Login expired",
             "Your login session expired or was already used. Please try logging in again.",
         );
     };
-    let jar = jar.clone().remove(Cookie::from(FLOW_COOKIE_NAME));
+    // The removal must match the original's `Path` and, for a `__Host-`
+    // cookie, carry `Secure` — browsers ignore a `__Host-` Set-Cookie
+    // without it, which would leave the used flow cookie in place.
+    let jar = jar.clone().remove(
+        Cookie::build(flow_cookie_name)
+            .path("/")
+            .secure(cookies_should_be_secure(&headers))
+            .build(),
+    );
 
     let flow: FlowState = match serde_json::from_str(flow_cookie.value()) {
         Ok(flow) => flow,
