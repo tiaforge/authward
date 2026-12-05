@@ -1914,6 +1914,82 @@ async fn path_required_group_override_replaces_host_level_check() {
 }
 
 #[tokio::test]
+async fn path_required_group_denies_non_canonical_or_case_variant_paths_instead_of_falling_back() {
+    let (idp_base_url, _refresh_grant_count, _refresh_tokens) =
+        spawn_mock_idp(Duration::from_secs(3600)).await;
+    let db_dir = tempfile::tempdir().unwrap();
+
+    let mut cfg = base_config(&db_dir.path().join("sessions.db"));
+    add_domain(&mut cfg, "test.local", "auth.test.local", &idp_base_url);
+    // No host-level required_group: falling back to it on an unmatchable
+    // path would mean "any valid login passes" — the fail-open this
+    // guards against.
+    let mut app_host = resolved_host("app.test.local", "test.local");
+    app_host.path_required_groups = vec![config::PathRequiredGroup {
+        path: "/admin/*".to_string(),
+        required_group: "admins".to_string(),
+    }];
+    cfg.hosts.insert("app.test.local".to_string(), app_host);
+    let (app, _state) = spawn_app_with_config(cfg).await;
+
+    let idp_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let mut user_only = Browser::new();
+    login_as_with_groups(
+        &app,
+        &idp_client,
+        &mut user_only,
+        "user-only",
+        "users",
+        "https://app.test.local/",
+    )
+    .await;
+
+    // Each of these is served as /admin/secret by some common backend
+    // (path normalization, servlet `;params`, case-insensitive routing).
+    for uri in [
+        "/admin//secret",
+        "/admin/./secret",
+        "//admin/secret",
+        "/admin;x/secret",
+        "/ADMIN/secret",
+    ] {
+        assert_eq!(
+            user_only
+                .get_verify_for_uri(&app, "app.test.local", uri)
+                .await
+                .status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "{uri} must be denied, not fall back to the (unset) host-level required_group"
+        );
+    }
+
+    // A missing X-Forwarded-Uri can't be matched against the overrides
+    // either.
+    assert_eq!(
+        user_only
+            .get(&app, "app.test.local", "/verify")
+            .await
+            .status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "a missing X-Forwarded-Uri must be denied on a host with path_required_groups"
+    );
+
+    // Clean paths outside /admin/* still pass with no host-level group.
+    assert_eq!(
+        user_only
+            .get_verify_for_uri(&app, "app.test.local", "/other")
+            .await
+            .status(),
+        reqwest::StatusCode::OK,
+        "a clean path outside /admin/* must still pass"
+    );
+}
+
+#[tokio::test]
 async fn bypass_path_wins_over_path_required_group_override() {
     let (idp_base_url, _count, _tokens) = spawn_mock_idp(Duration::from_secs(3600)).await;
     let db_dir = tempfile::tempdir().unwrap();

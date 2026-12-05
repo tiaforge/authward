@@ -18,7 +18,12 @@
 //! textually starts with `/public/` without semantically targeting that
 //! subtree, so a decoded path containing a `.`/`..` segment or a `//` is
 //! rejected outright too, regardless of which pattern it's checked
-//! against. (Backslashes are deliberately not treated as separators —
+//! against. The same goes for a `;` anywhere in the decoded path:
+//! servlet-style backends (Tomcat, Jetty, Spring) treat `;...` as a
+//! path parameter and strip it before routing, so `/public/..;/admin`
+//! textually starts with `/public/` but is served as `/admin`. Rather
+//! than model which backends do that, a decoded `;` is rejected outright
+//! too. (Backslashes are deliberately not treated as separators —
 //! this stack is Unix/Caddy/Axum, not IIS, and `\` has no path-separator
 //! meaning anywhere in this pipeline.)
 
@@ -78,6 +83,16 @@ pub fn normalize_for_bypass_match(raw_target: &str) -> Option<String> {
     // with an allowed prefix while semantically targeting somewhere else
     // once resolved — reject outright rather than guess at resolution.
     if decoded.contains("//") || decoded.split('/').any(|s| s == "." || s == "..") {
+        return None;
+    }
+
+    // A `;` starts a path parameter for servlet-style backends, which
+    // strip it before routing — `/public/..;/admin` sails past the dot-
+    // segment check above (the segment is `..;`, not `..`) yet resolves
+    // to `/admin` there, and `/admin;x/secret` is served as
+    // `/admin/secret`. Reject any `;` (raw or `%3b`-encoded, since this
+    // runs after decoding) rather than guess how the backend parses it.
+    if decoded.contains(';') {
         return None;
     }
 
@@ -321,6 +336,34 @@ mod tests {
         let patterns = unrestricted(&["/public/*"]);
         assert!(!matches_bypass("/public/../admin", None, &patterns));
         assert!(!matches_bypass("/public/%2e%2e/admin", None, &patterns));
+    }
+
+    #[test]
+    fn path_parameter_in_request_never_matches_even_under_a_wildcard() {
+        // Servlet-style backends strip `;params` from each segment, so
+        // these all resolve to something outside `/public/` there.
+        let patterns = unrestricted(&["/public/*"]);
+        assert!(!matches_bypass("/public/..;/admin", None, &patterns));
+        assert!(!matches_bypass("/public/%2e%2e;/admin", None, &patterns));
+        assert!(!matches_bypass("/public/..%3b/admin", None, &patterns));
+        assert!(!matches_bypass("/public/x;y", None, &patterns));
+        assert!(!matches_bypass(
+            "/healthz;x",
+            None,
+            &unrestricted(&["/healthz"])
+        ));
+    }
+
+    #[test]
+    fn semicolon_is_non_canonical() {
+        assert_eq!(normalize_for_bypass_match("/public/..;/admin"), None);
+        assert_eq!(normalize_for_bypass_match("/admin;x/secret"), None);
+        assert_eq!(normalize_for_bypass_match("/admin%3bx/secret"), None);
+        // A `;` in the query string is not part of the path and is fine.
+        assert_eq!(
+            normalize_for_bypass_match("/healthz?a=1;b=2").as_deref(),
+            Some("/healthz")
+        );
     }
 
     #[test]

@@ -769,10 +769,26 @@ pub async fn verify(
     // Group-membership authorization (Phase 4): no `required_group`
     // configured on this host means no check, any valid login passes. A
     // path matching `path_required_groups` overrides `required_group`
-    // entirely for this request rather than adding to it.
-    let effective_required_group =
-        crate::authz::matching_path_required_group(uri, &resolved_host.path_required_groups)
-            .or(resolved_host.required_group.as_deref());
+    // entirely for this request rather than adding to it. A request
+    // target that can't be safely matched against `path_required_groups`
+    // (non-canonical, or matching only case-insensitively) is denied
+    // outright rather than falling back to `required_group`, which may
+    // be unset or weaker than the override it might have dodged.
+    let effective_required_group = match crate::authz::matching_path_required_group(
+        uri,
+        &resolved_host.path_required_groups,
+    ) {
+        crate::authz::PathGroupOverride::Override(group) => Some(group),
+        crate::authz::PathGroupOverride::NoOverride => resolved_host.required_group.as_deref(),
+        crate::authz::PathGroupOverride::Ambiguous => {
+            tracing::info!(subject = %session.subject, host, uri, "denied: ambiguous path under path_required_groups");
+            return error_page(
+                StatusCode::FORBIDDEN,
+                "Not authorized",
+                "You're signed in, but you don't have access to this application.",
+            );
+        }
+    };
     if let Some(required_group) = effective_required_group
         && !crate::authz::has_required_group(
             &session.claims_json,
@@ -901,13 +917,23 @@ async fn bearer_auth(
             // IdP's access tokens don't carry the group claim at all,
             // this fails closed (denies) rather than silently skipping
             // the check, consistent with the rest of this codebase. Same
-            // `path_required_groups` override as the cookie-session path.
+            // `path_required_groups` override as the cookie-session path,
+            // including denying a request target that can't be safely
+            // matched against it rather than falling back.
             let uri = headers.get("x-forwarded-uri").and_then(|v| v.to_str().ok());
-            let effective_required_group = crate::authz::matching_path_required_group(
+            let effective_required_group = match crate::authz::matching_path_required_group(
                 uri,
                 &resolved_host.path_required_groups,
-            )
-            .or(resolved_host.required_group.as_deref());
+            ) {
+                crate::authz::PathGroupOverride::Override(group) => Some(group),
+                crate::authz::PathGroupOverride::NoOverride => {
+                    resolved_host.required_group.as_deref()
+                }
+                crate::authz::PathGroupOverride::Ambiguous => {
+                    tracing::info!(host = ?resolved_host.host, uri, "bearer token denied: ambiguous path under path_required_groups");
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+            };
             if let Some(required_group) = effective_required_group
                 && !crate::authz::has_required_group(
                     &claims,
