@@ -173,11 +173,16 @@ own flow cookie on the browser and finish a login into the attacker's
 account (login CSRF). The browser's check is on the name's literal
 bytes, so a sibling *can* still plant a look-alike such as
 `%5F%5FHost-authward_flow` domain-wide; authward's `/callback` therefore
-reads only a cookie whose name is byte-for-byte `__Host-authward_flow`,
-and refuses the login ("Login expired", plus a
-`"callback flow cookie refused — possible planted cookie"` warning in
-the log) if any other cookie name percent-decodes to it or the name is
-sent twice. Only plain-http requests (`X-Forwarded-Proto: http`, for
+reads only a cookie whose name is byte-for-byte `__Host-authward_flow`.
+Any other cookie name that percent-decodes to it is ignored — the login
+still completes with the genuine cookie, so planting look-alikes can't
+lock users out — and logged as a
+`"callback flow cookie look-alike ignored — possible planted cookie"`
+warning. If the genuine name itself is sent twice (or its value doesn't
+decode), the login is refused ("Login expired", plus a
+`"callback flow cookie refused — possible planted cookie"` warning).
+Either warning means something under the domain is likely planting
+cookies. Only plain-http requests (`X-Forwarded-Proto: http`, for
 local development) use the unprefixed `authward_flow`, and an https
 `/callback` never reads it. Logins that are in flight when you upgrade
 to a version with this change fail once with "Login expired"; signing

@@ -3128,17 +3128,39 @@ async fn start_flow(
 }
 
 async fn https_callback(app: &str, cookie: &str, code: &str, state: &str) -> reqwest::Response {
-    reqwest::Client::builder()
+    https_callback_lines(app, &[cookie], code, state).await
+}
+
+/// `https_callback` with each of `cookie_lines` sent as its own `Cookie`
+/// header line, as HTTP/2 browsers (and some proxies) do.
+async fn https_callback_lines(
+    app: &str,
+    cookie_lines: &[&str],
+    code: &str,
+    state: &str,
+) -> reqwest::Response {
+    let mut request = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap()
         .get(format!("{app}/callback?code={code}&state={state}"))
         .header("host", "auth.test.local")
-        .header("x-forwarded-proto", "https")
-        .header("cookie", cookie)
-        .send()
-        .await
+        .header("x-forwarded-proto", "https");
+    for line in cookie_lines {
+        request = request.header("cookie", *line);
+    }
+    request.send().await.unwrap()
+}
+
+/// The `name=value` value of a `Set-Cookie` line.
+fn set_cookie_value(line: &str) -> String {
+    line.split(';')
+        .next()
         .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1
+        .to_string()
 }
 
 #[tokio::test]
@@ -3187,19 +3209,69 @@ async fn https_flow_cookie_is_host_prefixed_and_the_plain_name_is_not_accepted()
     // domain-wide — and the cookie crate decodes names, so a plain
     // `PrivateCookieJar::get` would read each as the genuine cookie. With
     // the matching code/state, accepting one would complete a login CSRF.
-    // A look-alike next to the genuine cookie is refused too (whichever
-    // order the browser sends them in), as is the literal name twice.
+    // The literal name twice is refused too, and so is a genuine-named
+    // cookie with a junk value even when a look-alike next to it carries
+    // the real one: a look-alike's value is never used.
     for cookie in [
         format!("%5F%5FHost-authward_flow={value}"),
         format!("__Host%2Dauthward_flow={value}"),
         format!("_%5fHost-authward_flow={value}"),
-        format!("__Host-authward_flow={value}; %5F%5FHost-authward_flow={value}"),
-        format!("__Host%2Dauthward_flow={value}; __Host-authward_flow={value}"),
         format!("__Host-authward_flow={value}; __Host-authward_flow={value}"),
+        format!("__Host-authward_flow=junk; %5F%5FHost-authward_flow={value}"),
+        format!("__Host%2Dauthward_flow={value}; __Host-authward_flow=junk"),
     ] {
         let resp = https_callback(&app, &cookie, &code, &state).await;
         assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{cookie}");
         assert!(set_cookie_lines(&resp, "authward_session").is_empty());
+    }
+    let resp = https_callback_lines(
+        &app,
+        &[
+            "__Host-authward_flow=junk",
+            &format!("__Host%2Dauthward_flow={value}"),
+        ],
+        &code,
+        &state,
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(set_cookie_lines(&resp, "authward_session").is_empty());
+
+    // A look-alike next to the genuine cookie, though, is simply ignored:
+    // the genuine cookie still completes its own login (whichever order
+    // the browser sends them in, on one `Cookie` line or two), so a
+    // sibling app planting look-alikes domain-wide can't lock everyone
+    // out. Each look-alike here carries a *different* valid flow cookie
+    // (another login's), so a login that succeeds with this flow's
+    // code/state proves the genuine value — not the look-alike's — was
+    // decrypted (the other flow's `state` wouldn't match).
+    for (look_alike_name, order, separate_lines) in [
+        ("%5F%5FHost-authward_flow", "genuine first", false),
+        ("__Host%2Dauthward_flow", "look-alike first", false),
+        ("_%5fHost-authward_flow", "genuine first", true),
+        ("%5F%5FHost-authward_flow", "look-alike first", true),
+    ] {
+        let (line, code, state) = start_flow(&app, &idp, "https", "__Host-authward_flow").await;
+        let (other_line, _, _) = start_flow(&app, &idp, "https", "__Host-authward_flow").await;
+        let genuine = format!("__Host-authward_flow={}", set_cookie_value(&line));
+        let look_alike = format!("{look_alike_name}={}", set_cookie_value(&other_line));
+        let pairs = if order == "genuine first" {
+            [genuine, look_alike]
+        } else {
+            [look_alike, genuine]
+        };
+        let resp = if separate_lines {
+            https_callback_lines(&app, &[&pairs[0], &pairs[1]], &code, &state).await
+        } else {
+            https_callback(&app, &pairs.join("; "), &code, &state).await
+        };
+        let context = format!("{pairs:?}, separate lines: {separate_lines}");
+        assert_eq!(resp.status(), reqwest::StatusCode::SEE_OTHER, "{context}");
+        assert_eq!(
+            set_cookie_lines(&resp, "authward_session").len(),
+            1,
+            "{context}"
+        );
     }
 
     // The genuine `__Host-` cookie still completes the login, and its

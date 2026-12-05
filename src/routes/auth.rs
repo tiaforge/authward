@@ -47,9 +47,9 @@ const SESSION_COOKIE_NAME: &str = "authward_session";
 /// that name — and the jar would hand it back as `__Host-authward_flow`.
 /// So `callback` never reads the flow cookie from the jar; it goes through
 /// `literal_request_cookie`, which accepts only a pair whose name is
-/// byte-for-byte this constant and refuses outright if any other pair
-/// decodes to it. The prefix guarantee therefore holds exactly as far as
-/// the browser enforces it, and no further.
+/// byte-for-byte this constant and skips (and reports, for a log line) any
+/// other pair that merely decodes to it. The prefix guarantee therefore
+/// holds exactly as far as the browser enforces it, and no further.
 const FLOW_COOKIE_NAME_SECURE: &str = "__Host-authward_flow";
 /// Flow cookie name for the plain-http (dev) case only, where a `__Host-`
 /// cookie can't be set at all (it requires `Secure`).
@@ -78,16 +78,33 @@ fn flow_cookie_name(headers: &HeaderMap) -> &'static str {
     }
 }
 
+/// The `reason` logged when `literal_request_cookie` skips a look-alike
+/// name. The same wording the look-alike case used back when it refused
+/// the whole lookup, so log searches and alerts keyed on it keep working.
+const LOOK_ALIKE_REASON: &str = "percent-encoded look-alike of the cookie name";
+
 /// What `literal_request_cookie` found for one cookie name in the raw
 /// `Cookie` request header(s).
+#[derive(Debug)]
+struct LiteralLookup {
+    /// The literal pair, if one can be used.
+    cookie: LiteralCookie,
+    /// How many pairs were skipped because their raw name differs from the
+    /// one asked for but percent-decodes to it. Never used, never fatal —
+    /// but nonzero is a sign something under the base domain is planting
+    /// cookies, so the caller logs it.
+    look_alikes_skipped: usize,
+}
+
+/// The literal pair's verdict within a `LiteralLookup`.
 #[derive(Debug)]
 enum LiteralCookie {
     /// No pair is named exactly that.
     Missing,
-    /// The name can't be trusted for this request: it appears literally
-    /// more than once, some *other* raw name percent-decodes to it, or the
-    /// one literal pair's value doesn't decode. The `&'static str` says
-    /// which, for the log line.
+    /// The literal name can't be trusted for this request: it appears
+    /// more than once, or the one literal pair's value doesn't decode.
+    /// The `&'static str` says which, for the log line. (A *look-alike*
+    /// name is not a reason to refuse — see `literal_request_cookie`.)
     Refused(&'static str),
     /// Exactly one pair is literally named that, with its value
     /// percent-decoded the same way `Cookie::parse_encoded` (and so
@@ -98,7 +115,7 @@ enum LiteralCookie {
 }
 
 /// Finds the cookie named *literally* `name` in the request's raw `Cookie`
-/// header(s), refusing if anything else in them could pass for it.
+/// header(s), ignoring anything else that merely decodes to the same name.
 ///
 /// Why not just `PrivateCookieJar::get`: the jar is built with
 /// `Cookie::parse_encoded`, which percent-decodes cookie names as well as
@@ -108,20 +125,30 @@ enum LiteralCookie {
 /// Domain=.example.com` unhindered and the jar would decode the name and
 /// decrypt it as if it were the genuine, host-only `__Host-authward_flow`
 /// (see `FLOW_COOKIE_NAME_SECURE`). Here, a pair counts only if its name is
-/// byte-for-byte `name`; and since a planted look-alike next to a genuine
-/// cookie is itself a sign of tampering (and would otherwise be a coin
-/// toss over header order), any look-alike — a raw name that differs from
-/// `name` but decodes to it — refuses the whole lookup rather than being
-/// skipped. So does a second literal pair, which a browser never sends for
-/// one host-only `Path=/` cookie.
+/// byte-for-byte `name`.
+///
+/// A look-alike — a raw name that differs from `name` but decodes to it —
+/// is skipped and counted in `look_alikes_skipped`, *not* treated as a
+/// reason to refuse. Its value is never read, so whether one is present
+/// can't change which cookie gets decrypted: there is no header-order coin
+/// toss to guard against. Refusing on it would add no safety and would
+/// hand any sibling app on the base domain a denial of service — plant
+/// `%5F%5FHost-authward_flow=x; Domain=.example.com` once and every login
+/// in that browser fails with "Login expired" until the cookie is cleared.
+/// It is still a sign of tampering, which is why the caller logs the count.
+///
+/// A second *literal* pair does refuse: a browser never sends two for one
+/// host-only `Path=/` cookie, and there is no telling which is genuine.
 ///
 /// Splitting mirrors axum-extra's own `cookies_from_request`: every
 /// `Cookie` header line that is valid visible ASCII, split on `;`, name =
 /// everything before the first `=`, trimmed. Pairs the jar would drop
 /// (no `=`, empty name, invalid UTF-8 once decoded) can't alias anything
 /// and are ignored, except that a *literal* `name` pair that fails to
-/// decode is refused rather than silently treated as absent.
-fn literal_request_cookie(headers: &HeaderMap, name: &str) -> LiteralCookie {
+/// decode is refused rather than silently treated as absent. Refusal stops
+/// the scan, so `look_alikes_skipped` then counts only those seen before
+/// it — the caller logs the refusal either way.
+fn literal_request_cookie(headers: &HeaderMap, name: &str) -> LiteralLookup {
     let pairs = headers
         .get_all(axum::http::header::COOKIE)
         .into_iter()
@@ -129,22 +156,30 @@ fn literal_request_cookie(headers: &HeaderMap, name: &str) -> LiteralCookie {
         .flat_map(|value| value.split(';'));
 
     let mut found = None;
+    let mut look_alikes_skipped = 0;
+    let refused = |reason, look_alikes_skipped| LiteralLookup {
+        cookie: LiteralCookie::Refused(reason),
+        look_alikes_skipped,
+    };
     for pair in pairs {
         let raw_name = pair.split_once('=').map_or(pair, |(raw_name, _)| raw_name);
         if raw_name.trim() == name {
             if found.is_some() {
-                return LiteralCookie::Refused("cookie name sent more than once");
+                return refused("cookie name sent more than once", look_alikes_skipped);
             }
             match Cookie::parse_encoded(pair.to_owned()) {
                 Ok(cookie) => found = Some(cookie),
-                Err(_) => return LiteralCookie::Refused("cookie value failed to decode"),
+                Err(_) => return refused("cookie value failed to decode", look_alikes_skipped),
             }
         } else if Cookie::parse_encoded(pair.to_owned()).is_ok_and(|decoded| decoded.name() == name)
         {
-            return LiteralCookie::Refused("percent-encoded look-alike of the cookie name");
+            look_alikes_skipped += 1;
         }
     }
-    found.map_or(LiteralCookie::Missing, LiteralCookie::Found)
+    LiteralLookup {
+        cookie: found.map_or(LiteralCookie::Missing, LiteralCookie::Found),
+        look_alikes_skipped,
+    }
 }
 
 #[derive(Deserialize)]
@@ -554,12 +589,23 @@ pub async fn callback(
     // The flow cookie is decrypted from the one raw pair literally named
     // `flow_cookie_name` — never from `jar.get`, which would also accept a
     // percent-encoded look-alike name that browsers don't hold to the
-    // `__Host-` rules (see `literal_request_cookie`). A look-alike or
-    // duplicate gets the same "Login expired" as no cookie at all: the
-    // victim of a planting attempt just signs in again, and nothing in
-    // the response tells the attacker which check tripped.
+    // `__Host-` rules (see `literal_request_cookie`). A look-alike is
+    // skipped — the literal pair, if any, is used as if it weren't there —
+    // so planting one can't block logins; it is only logged. A duplicated
+    // literal name (or one whose value won't decode) gets the same "Login
+    // expired" as no cookie at all: nothing in the response tells an
+    // attacker which check tripped.
     let flow_cookie_name = flow_cookie_name(&headers);
-    let flow_cookie = match literal_request_cookie(&headers, flow_cookie_name) {
+    let lookup = literal_request_cookie(&headers, flow_cookie_name);
+    if lookup.look_alikes_skipped > 0 {
+        tracing::warn!(
+            cookie = flow_cookie_name,
+            reason = LOOK_ALIKE_REASON,
+            count = lookup.look_alikes_skipped,
+            "callback flow cookie look-alike ignored — possible planted cookie (login CSRF attempt)"
+        );
+    }
+    let flow_cookie = match lookup.cookie {
         LiteralCookie::Found(raw) => {
             let mut raw_jar = cookie::CookieJar::new();
             raw_jar.add_original(raw);
@@ -1506,24 +1552,31 @@ mod tests {
         headers
     }
 
-    fn found_value(outcome: LiteralCookie) -> String {
-        match outcome {
+    fn found_value(lookup: LiteralLookup) -> String {
+        match lookup.cookie {
             LiteralCookie::Found(cookie) => cookie.value().to_string(),
             other => panic!("expected Found, got {other:?}"),
         }
     }
 
+    fn lookup(lines: &[&str], name: &str) -> LiteralLookup {
+        literal_request_cookie(&cookie_headers(lines), name)
+    }
+
     #[test]
     fn literal_request_cookie_finds_the_literal_pair_among_others() {
-        let headers = cookie_headers(&["a=1; __Host-authward_flow=abc; b=2"]);
-        assert_eq!(
-            found_value(literal_request_cookie(&headers, FLOW_COOKIE_NAME_SECURE)),
-            "abc"
+        let found = lookup(
+            &["a=1; __Host-authward_flow=abc; b=2"],
+            FLOW_COOKIE_NAME_SECURE,
         );
+        assert_eq!(found.look_alikes_skipped, 0);
+        assert_eq!(found_value(found), "abc");
         // Across several header lines too.
-        let headers = cookie_headers(&["a=1", "__Host-authward_flow=abc"]);
         assert_eq!(
-            found_value(literal_request_cookie(&headers, FLOW_COOKIE_NAME_SECURE)),
+            found_value(lookup(
+                &["a=1", "__Host-authward_flow=abc"],
+                FLOW_COOKIE_NAME_SECURE
+            )),
             "abc"
         );
     }
@@ -1533,9 +1586,11 @@ mod tests {
         // axum-extra sets cookies via `Cookie::encoded()`, so the value
         // may arrive percent-encoded; it must come back decoded, exactly
         // as `PrivateCookieJar` would have seen it.
-        let headers = cookie_headers(&["__Host-authward_flow=a%2Bb%3D"]);
         assert_eq!(
-            found_value(literal_request_cookie(&headers, FLOW_COOKIE_NAME_SECURE)),
+            found_value(lookup(
+                &["__Host-authward_flow=a%2Bb%3D"],
+                FLOW_COOKIE_NAME_SECURE
+            )),
             "a+b="
         );
     }
@@ -1550,45 +1605,52 @@ mod tests {
             // Different case: not the same cookie name.
             &["__host-authward_flow=abc"][..],
         ] {
-            assert!(
-                matches!(
-                    literal_request_cookie(&cookie_headers(lines), FLOW_COOKIE_NAME_SECURE),
-                    LiteralCookie::Missing
-                ),
-                "{lines:?}"
-            );
+            let found = lookup(lines, FLOW_COOKIE_NAME_SECURE);
+            assert!(matches!(found.cookie, LiteralCookie::Missing), "{lines:?}");
+            assert_eq!(found.look_alikes_skipped, 0, "{lines:?}");
         }
     }
 
     #[test]
-    fn literal_request_cookie_refuses_encoded_look_alikes() {
+    fn literal_request_cookie_skips_encoded_look_alikes_and_counts_them() {
+        // Alone, a look-alike is never a stand-in for the literal name:
+        // the lookup comes back empty-handed (and the caller logs it).
         for lines in [
-            // Alone ...
             &["%5F%5FHost-authward_flow=evil"][..],
             &["__Host%2Dauthward_flow=evil"][..],
             &["_%5fHost-authward_flow=evil"][..],
-            // ... and next to a genuine cookie, in either order and on
-            // separate header lines.
+        ] {
+            let found = lookup(lines, FLOW_COOKIE_NAME_SECURE);
+            assert!(matches!(found.cookie, LiteralCookie::Missing), "{lines:?}");
+            assert_eq!(found.look_alikes_skipped, 1, "{lines:?}");
+        }
+        // Next to a genuine cookie — in either order, on one header line
+        // or several — the genuine value is used and the look-alike's
+        // never is, so a planted one can't block (or hijack) a login.
+        for lines in [
             &["__Host-authward_flow=good; %5F%5FHost-authward_flow=evil"][..],
             &["%5F%5FHost-authward_flow=evil; __Host-authward_flow=good"][..],
             &["__Host-authward_flow=good", "__Host%2Dauthward_flow=evil"][..],
+            &["__Host%2Dauthward_flow=evil", "__Host-authward_flow=good"][..],
         ] {
-            assert!(
-                matches!(
-                    literal_request_cookie(&cookie_headers(lines), FLOW_COOKIE_NAME_SECURE),
-                    LiteralCookie::Refused(_)
-                ),
-                "{lines:?}"
-            );
+            let found = lookup(lines, FLOW_COOKIE_NAME_SECURE);
+            assert_eq!(found.look_alikes_skipped, 1, "{lines:?}");
+            assert_eq!(found_value(found), "good", "{lines:?}");
         }
+        // Several are all counted.
+        let found = lookup(
+            &["%5F%5FHost-authward_flow=x; __Host-authward_flow=good; __Host%2Dauthward_flow=y"],
+            FLOW_COOKIE_NAME_SECURE,
+        );
+        assert_eq!(found.look_alikes_skipped, 2);
+        assert_eq!(found_value(found), "good");
         // Same rule for the plain-http name.
-        assert!(matches!(
-            literal_request_cookie(
-                &cookie_headers(&["authward_flow=good; authward%5Fflow=evil"]),
-                FLOW_COOKIE_NAME_INSECURE
-            ),
-            LiteralCookie::Refused(_)
-        ));
+        let found = lookup(
+            &["authward_flow=good; authward%5Fflow=evil"],
+            FLOW_COOKIE_NAME_INSECURE,
+        );
+        assert_eq!(found.look_alikes_skipped, 1);
+        assert_eq!(found_value(found), "good");
     }
 
     #[test]
@@ -1596,11 +1658,31 @@ mod tests {
         for lines in [
             &["__Host-authward_flow=a; __Host-authward_flow=b"][..],
             &["__Host-authward_flow=a", "__Host-authward_flow=b"][..],
+            // A look-alike alongside doesn't rescue it.
+            &["__Host-authward_flow=a; %5F%5FHost-authward_flow=x; __Host-authward_flow=b"][..],
         ] {
             assert!(
                 matches!(
-                    literal_request_cookie(&cookie_headers(lines), FLOW_COOKIE_NAME_SECURE),
+                    lookup(lines, FLOW_COOKIE_NAME_SECURE).cookie,
                     LiteralCookie::Refused(_)
+                ),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_request_cookie_refuses_a_literal_value_that_fails_to_decode() {
+        // `%FF` decodes to a byte that isn't UTF-8 — and a look-alike with
+        // a decodable value next to it is not used instead.
+        for lines in [
+            &["__Host-authward_flow=%FF"][..],
+            &["__Host-authward_flow=%FF; %5F%5FHost-authward_flow=good"][..],
+        ] {
+            assert!(
+                matches!(
+                    lookup(lines, FLOW_COOKIE_NAME_SECURE).cookie,
+                    LiteralCookie::Refused("cookie value failed to decode")
                 ),
                 "{lines:?}"
             );
@@ -1610,11 +1692,12 @@ mod tests {
     #[test]
     fn literal_request_cookie_ignores_unrelated_encoded_names() {
         // Percent-encoded names that decode to something else are none of
-        // our business.
-        let headers = cookie_headers(&["x%5Fy=1; __Host-authward_flow=abc; %ZZ=2"]);
-        assert_eq!(
-            found_value(literal_request_cookie(&headers, FLOW_COOKIE_NAME_SECURE)),
-            "abc"
+        // our business — not even counted as look-alikes.
+        let found = lookup(
+            &["x%5Fy=1; __Host-authward_flow=abc; %ZZ=2"],
+            FLOW_COOKIE_NAME_SECURE,
         );
+        assert_eq!(found.look_alikes_skipped, 0);
+        assert_eq!(found_value(found), "abc");
     }
 }

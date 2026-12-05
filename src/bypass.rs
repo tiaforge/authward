@@ -23,9 +23,15 @@
 //! path parameter and strip it before routing, so `/public/..;/admin`
 //! textually starts with `/public/` but is served as `/admin`. Rather
 //! than model which backends do that, a decoded `;` is rejected outright
-//! too. (Backslashes are deliberately not treated as separators —
-//! this stack is Unix/Caddy/Axum, not IIS, and `\` has no path-separator
-//! meaning anywhere in this pipeline.)
+//! too. Likewise a decoded backslash or ASCII control character
+//! (0x00-0x1F, 0x7F): `\` has no path-separator meaning to Caddy or to
+//! authward, but some backends (and the frameworks or file servers behind
+//! them) normalize it to `/`, so `/public/..\admin` would sail past the
+//! dot-segment check yet be served as `/admin`; and a NUL, tab or newline
+//! can truncate or split the path in a backend that treats it as a
+//! C-string or strips whitespace. Neither has any place in a canonical
+//! path, so — as with `;` — rather than model each backend, a path
+//! containing either is rejected outright.
 
 /// One `bypass_paths` entry, already validated at config-load time.
 #[derive(Debug, Clone)]
@@ -93,6 +99,17 @@ pub fn normalize_for_bypass_match(raw_target: &str) -> Option<String> {
     // `/admin/secret`. Reject any `;` (raw or `%3b`-encoded, since this
     // runs after decoding) rather than guess how the backend parses it.
     if decoded.contains(';') {
+        return None;
+    }
+
+    // A `\` is a path separator to some backends (anything that does
+    // Windows-style normalization, and a few routers that "helpfully"
+    // fold it to `/`), so `/public/..\admin` would resolve to `/admin`
+    // there; a control character (`%00`, `%09`, `%0a`, ..., `%7f`) can
+    // truncate the path at a NUL or be trimmed/split away. Either one,
+    // raw or percent-encoded (this runs after decoding), is rejected like
+    // `;` rather than guessing what the backend does with it.
+    if decoded.contains('\\') || decoded.chars().any(|c| c.is_ascii_control()) {
         return None;
     }
 
@@ -363,6 +380,68 @@ mod tests {
         assert_eq!(
             normalize_for_bypass_match("/healthz?a=1;b=2").as_deref(),
             Some("/healthz")
+        );
+    }
+
+    #[test]
+    fn backslash_is_non_canonical() {
+        for target in [
+            "/public/..\\admin",
+            "/public/..%5cadmin",
+            "/public/..%5Cadmin",
+            "/public\\x",
+            "/\\",
+        ] {
+            assert_eq!(normalize_for_bypass_match(target), None, "{target}");
+        }
+        // Never matches a wildcard it textually sits under.
+        assert!(!matches_bypass(
+            "/public/..\\admin",
+            None,
+            &unrestricted(&["/public/*"])
+        ));
+        assert!(!matches_bypass(
+            "/public/..%5cadmin",
+            None,
+            &unrestricted(&["/public/*"])
+        ));
+        // A `\` in the query string is not part of the path and is fine.
+        assert_eq!(
+            normalize_for_bypass_match("/healthz?a=\\b").as_deref(),
+            Some("/healthz")
+        );
+    }
+
+    #[test]
+    fn control_characters_are_non_canonical() {
+        for target in [
+            "/public/x%00.png",
+            "/healthz%00",
+            "/public/%09",
+            "/public/x%0a",
+            "/public/x%0D",
+            "/public/x%1f",
+            "/public/x%7f",
+            "/public/x\tY",
+            "/public/x\u{7f}",
+        ] {
+            assert_eq!(normalize_for_bypass_match(target), None, "{target:?}");
+        }
+        assert!(!matches_bypass(
+            "/healthz%00",
+            None,
+            &unrestricted(&["/healthz%00", "/healthz"])
+        ));
+        assert!(!matches_bypass(
+            "/public/x%00",
+            None,
+            &unrestricted(&["/public/*"])
+        ));
+        // The boundary characters either side are fine: a space (0x20)
+        // and `~` (0x7E) are ordinary path bytes.
+        assert_eq!(
+            normalize_for_bypass_match("/public/a%20b~").as_deref(),
+            Some("/public/a b~")
         );
     }
 
