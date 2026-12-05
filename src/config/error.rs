@@ -160,6 +160,29 @@ pub enum ConfigError {
     )]
     PathRequiredGroupEmptyGroup { host: String, path: String },
 
+    /// Two `path_required_groups` entries on one host that disagree only
+    /// in letter case about some path the operator configured: a request
+    /// to `request_path` matches `later` exactly but `earlier` (listed
+    /// first) only ignoring case. The request-time check treats exactly
+    /// that disagreement as ambiguous and denies it, so the path would be
+    /// a permanent 403 for everyone. See
+    /// `config::check_path_required_group_case_conflicts`.
+    #[error(
+        "host `{host}`: path_required_groups entries `{earlier}` and \
+         `{later}` conflict by letter case — a request to `{request_path}` \
+         matches `{later}` exactly but the earlier `{earlier}` only \
+         ignoring case, which is treated as ambiguous and denied (403) to \
+         everyone. Paths here are case-sensitive, but a backend with \
+         case-insensitive routing could serve either; spell both entries \
+         in the same case, or remove one"
+    )]
+    PathRequiredGroupCaseConflict {
+        host: String,
+        earlier: String,
+        later: String,
+        request_path: String,
+    },
+
     #[error("host `{host}`: `token_header` `{header}` can't be used: {reason}")]
     InvalidTokenHeader {
         host: String,

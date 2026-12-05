@@ -462,6 +462,94 @@ fn validate_path_required_group(
     }
 }
 
+/// Rejects a `path_required_groups` list in which two entries disagree
+/// only in letter case about a path the operator wrote down.
+///
+/// At request time `authz::matching_path_required_group` runs two passes —
+/// first entry matching exactly, first entry matching ignoring case — and
+/// denies (403) whenever they pick different entries, because a backend
+/// with case-insensitive routing could serve the request as either. That
+/// is the right call for a request in an unusual case (`/ADMIN/x` against
+/// `/admin/*`), but if the passes disagree on one of the list's *own*
+/// literal paths, ordinary requests to it are denied to everyone, forever,
+/// and nothing short of reading this code explains why. Two such shapes:
+///
+/// - entries whose paths differ but are equal ignoring ASCII case —
+///   `/Reports/*` and `/reports/*` — so everything under `/reports/` (and
+///   `/Reports/`) is a 403;
+/// - an earlier entry that covers a later one's path ignoring case but not
+///   exactly — `/Reports/*` listed before `/reports/q1` — so `/reports/q1`
+///   is a 403.
+///
+/// Both are found by one obviously-faithful test: for each entry, take the
+/// literal paths it was written to match (an exact path itself; for
+/// `/x/*`, `/x/` and the bare `/x` it also covers; for `/*`, `/`) and run
+/// the very same two passes the request-time check runs
+/// (`authz::first_exact_and_case_insensitive_match`). If they disagree,
+/// that path is a guaranteed 403 and the two entries they picked are
+/// reported. A path that isn't already canonical (one the request-side
+/// normalization would reject or change, such as one containing `//` or
+/// `%`) can't be requested as-is, so it's skipped for that test — the
+/// first shape is still checked for every pair directly, so it never
+/// depends on that. Each pair is reported once.
+///
+/// Deliberately *not* an error: a later entry whose paths merely overlap
+/// an earlier one's in a different case without the earlier one covering
+/// them — e.g. `/reports/Q1` before `/reports/*`. Only a request in a case
+/// the operator didn't write (`/reports/q1`) is ambiguous there, which is
+/// exactly what the runtime check is for.
+fn check_path_required_group_case_conflicts(
+    host: &str,
+    entries: &[PathRequiredGroup],
+    errors: &mut Vec<ConfigError>,
+) {
+    let mut reported = std::collections::HashSet::new();
+    let mut report = |earlier: usize, later: usize, request_path: &str| {
+        if reported.insert((earlier, later)) {
+            errors.push(ConfigError::PathRequiredGroupCaseConflict {
+                host: host.to_string(),
+                earlier: entries[earlier].path.clone(),
+                later: entries[later].path.clone(),
+                request_path: request_path.to_string(),
+            });
+        }
+    };
+
+    for (later, entry) in entries.iter().enumerate() {
+        for (earlier, other) in entries[..later].iter().enumerate() {
+            if other.path != entry.path && other.path.eq_ignore_ascii_case(&entry.path) {
+                let request_path = entry.path.strip_suffix('*').unwrap_or(&entry.path);
+                report(earlier, later, request_path);
+            }
+        }
+
+        let literal_paths = match entry.path.strip_suffix("/*") {
+            Some("") => vec!["/".to_string()],
+            Some(base) => vec![format!("{base}/"), base.to_string()],
+            None => vec![entry.path.clone()],
+        };
+        for path in literal_paths {
+            if crate::bypass::normalize_for_bypass_match(&path).as_deref() != Some(path.as_str()) {
+                continue;
+            }
+            if let (Some(exact), Some(case_insensitive)) =
+                crate::authz::first_exact_and_case_insensitive_match(&path, entries)
+                && exact != case_insensitive
+            {
+                // Matching exactly implies matching ignoring case, so the
+                // case-insensitive pass lands on the earlier entry. (`min`/
+                // `max` only so an exotic Unicode lowercasing that broke
+                // that couldn't put the pair in the wrong order.)
+                report(
+                    case_insensitive.min(exact),
+                    case_insensitive.max(exact),
+                    &path,
+                );
+            }
+        }
+    }
+}
+
 /// A token header must be a syntactically valid header name, and not one
 /// whose meaning is already taken: `Cookie` carries the session cookie
 /// and `Host` drives config lookup, so neither can carry a token.
@@ -730,6 +818,7 @@ fn resolve_host_fields(
             required_group: entry.required_group.clone(),
         });
     }
+    check_path_required_group_case_conflicts(label, &path_required_groups, &mut errors);
 
     let token_header = resolve_token_header(label, raw.token_header.as_deref(), &mut errors);
 
@@ -1256,6 +1345,154 @@ path_required_groups = [{{ path = "/admin/*", required_group = "" }}]
                 .any(|e| matches!(e, ConfigError::PathRequiredGroupEmptyGroup { .. })),
             "{errors:?}"
         );
+    }
+
+    /// Loads a config whose one host has `path_required_groups` built from
+    /// `entries` (path, group) — the case-conflict tests' boilerplate.
+    fn load_path_required_groups(entries: &[(&str, &str)]) -> Result<Config, Vec<ConfigError>> {
+        let list = entries
+            .iter()
+            .map(|(path, group)| format!("{{ path = \"{path}\", required_group = \"{group}\" }}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        load_str(&format!(
+            r#"{ONE_IDP}
+[domain."example.com"]
+auth_subdomain = "auth.example.com"
+
+[host."app.example.com"]
+path_required_groups = [{list}]
+"#
+        ))
+    }
+
+    /// The `(earlier, later, request_path)` of every case-conflict error.
+    fn case_conflicts(errors: &[ConfigError]) -> Vec<(String, String, String)> {
+        errors
+            .iter()
+            .filter_map(|e| match e {
+                ConfigError::PathRequiredGroupCaseConflict {
+                    host,
+                    earlier,
+                    later,
+                    request_path,
+                } => {
+                    assert_eq!(host, "app.example.com");
+                    Some((earlier.clone(), later.clone(), request_path.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn conflict(earlier: &str, later: &str, request_path: &str) -> (String, String, String) {
+        (earlier.into(), later.into(), request_path.into())
+    }
+
+    #[test]
+    fn path_required_groups_differing_only_in_case_is_an_error() {
+        // Every request under `/reports/` would otherwise be a permanent
+        // 403: the exact pass picks one entry, the case-insensitive pass
+        // the other. Either order, wildcard or exact.
+        for (first, second, request_path) in [
+            ("/Reports/*", "/reports/*", "/reports/"),
+            ("/reports/*", "/Reports/*", "/Reports/"),
+            ("/Admin", "/admin", "/admin"),
+        ] {
+            let errors = load_path_required_groups(&[(first, "a"), (second, "b")])
+                .expect_err(&format!("`{first}` + `{second}` should be rejected"));
+            assert_eq!(
+                case_conflicts(&errors),
+                vec![conflict(first, second, request_path)],
+                "{errors:?}"
+            );
+            let message = errors[0].to_string();
+            for needle in ["app.example.com", first, second] {
+                assert!(message.contains(needle), "{message}");
+            }
+        }
+        // Not adjacent, and even when the paths aren't canonical (so no
+        // request could reach them as-is): still a plain case conflict.
+        let errors =
+            load_path_required_groups(&[("/Data//x", "a"), ("/public/*", "p"), ("/data//X", "b")])
+                .expect_err("case-only duplicate should be rejected");
+        assert_eq!(
+            case_conflicts(&errors),
+            vec![conflict("/Data//x", "/data//X", "/data//X")]
+        );
+    }
+
+    #[test]
+    fn path_required_group_covered_by_an_earlier_entry_ignoring_case_is_an_error() {
+        // `/reports/q1` matches its own entry exactly but `/Reports/*`
+        // case-insensitively, so it would be a permanent 403.
+        let errors = load_path_required_groups(&[("/Reports/*", "a"), ("/reports/q1", "b")])
+            .expect_err("should be rejected");
+        assert_eq!(
+            case_conflicts(&errors),
+            vec![conflict("/Reports/*", "/reports/q1", "/reports/q1")]
+        );
+        // A nested wildcard, and the bare base path a `/x/*` entry covers.
+        let errors = load_path_required_groups(&[("/API/*", "a"), ("/api/v1/*", "b")])
+            .expect_err("should be rejected");
+        assert_eq!(
+            case_conflicts(&errors),
+            vec![conflict("/API/*", "/api/v1/*", "/api/v1/")]
+        );
+        let errors = load_path_required_groups(&[("/admin/*", "a"), ("/Admin", "b")])
+            .expect_err("should be rejected");
+        assert_eq!(
+            case_conflicts(&errors),
+            vec![conflict("/admin/*", "/Admin", "/Admin")]
+        );
+        // Several conflicts are all reported, each pair once (both of
+        // `/reports/*`'s literal paths trip the same pair).
+        let errors = load_path_required_groups(&[
+            ("/Reports/*", "a"),
+            ("/reports/*", "b"),
+            ("/Admin/*", "c"),
+            ("/admin/x", "d"),
+        ])
+        .expect_err("should be rejected");
+        assert_eq!(
+            case_conflicts(&errors),
+            vec![
+                conflict("/Reports/*", "/reports/*", "/reports/"),
+                conflict("/Admin/*", "/admin/x", "/admin/x"),
+            ]
+        );
+        // A later entry shadowed by the conflicting pair isn't reported
+        // separately: `/reports/q1` resolves to the same two entries.
+        let errors = load_path_required_groups(&[
+            ("/Reports/*", "a"),
+            ("/reports/*", "b"),
+            ("/reports/q1", "c"),
+        ])
+        .expect_err("should be rejected");
+        assert_eq!(
+            case_conflicts(&errors),
+            vec![conflict("/Reports/*", "/reports/*", "/reports/")]
+        );
+    }
+
+    #[test]
+    fn path_required_groups_without_a_case_conflict_load() {
+        for entries in [
+            // Ordinary nesting in either order, and a catch-all.
+            &[("/admin/*", "a"), ("/admin/reports/*", "b"), ("/*", "c")][..],
+            &[("/admin/reports/*", "b"), ("/admin/*", "a")][..],
+            // Different case, but no entry covers another's literal path
+            // ignoring case: only requests in a case nobody configured
+            // (`/reports/q1`) are ambiguous, which the runtime check
+            // handles.
+            &[("/reports/Q1", "a"), ("/reports/*", "b")][..],
+            &[("/Reports", "a"), ("/reports/q1", "b")][..],
+            // An exact duplicate isn't a *case* conflict (the first wins).
+            &[("/admin/*", "a"), ("/admin/*", "b")][..],
+        ] {
+            load_path_required_groups(entries)
+                .unwrap_or_else(|errors| panic!("{entries:?} should load: {errors:?}"));
+        }
     }
 
     #[test]

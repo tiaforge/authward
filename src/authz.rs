@@ -49,12 +49,20 @@ pub enum PathGroupOverride<'a> {
 /// only when) the host has at least one entry configured:
 ///
 /// - an absent `raw_target`, or one that fails the same conservative
-///   normalization `bypass_paths` uses (dot-segments, `//`, `;`, double-
-///   encoding, a fragment), is `Ambiguous`;
+///   normalization `bypass_paths` uses (dot-segments, `//`, `;`, `\`, an
+///   ASCII control character, double-encoding, a fragment), is
+///   `Ambiguous`;
 /// - so is a path whose case-insensitive match would pick a different
 ///   entry than its exact match (including "some entry" vs "none"), e.g.
 ///   `/ADMIN/secret` against `/admin/*` — backends with case-insensitive
 ///   routing (Express's default) would serve it as `/admin/secret`.
+///
+/// Config loading rejects any list in which that second rule would deny
+/// one of the list's *own* literal paths (e.g. `/Reports/*` next to
+/// `/reports/*`, or `/Reports/*` listed before `/reports/q1`; see
+/// `config::check_path_required_group_case_conflicts`), since such a path
+/// would be a permanent 403 for everyone. The check here stays regardless,
+/// as defense in depth and for request paths in an unusual case.
 ///
 /// A host with no `path_required_groups` always gets `NoOverride`,
 /// whatever the request target — exactly the pre-override behavior.
@@ -69,14 +77,7 @@ pub fn matching_path_required_group<'a>(
         return PathGroupOverride::Ambiguous;
     };
 
-    let exact = overrides
-        .iter()
-        .position(|o| path_group_pattern_matches(&o.path, &normalized));
-    let normalized_lower = normalized.to_lowercase();
-    let case_insensitive = overrides
-        .iter()
-        .position(|o| path_group_pattern_matches(&o.path.to_lowercase(), &normalized_lower));
-
+    let (exact, case_insensitive) = first_exact_and_case_insensitive_match(&normalized, overrides);
     if exact != case_insensitive {
         return PathGroupOverride::Ambiguous;
     }
@@ -84,6 +85,26 @@ pub fn matching_path_required_group<'a>(
         Some(i) => PathGroupOverride::Override(overrides[i].required_group.as_str()),
         None => PathGroupOverride::NoOverride,
     }
+}
+
+/// The index of the first entry (in list order) whose pattern matches the
+/// already-normalized request path `normalized` exactly, and of the first
+/// one that matches it ignoring case — the two passes
+/// `matching_path_required_group` compares. Shared with config loading,
+/// which runs it over each entry's own literal path, so the load-time
+/// check and the request-time one can't drift apart.
+pub(crate) fn first_exact_and_case_insensitive_match(
+    normalized: &str,
+    overrides: &[crate::config::PathRequiredGroup],
+) -> (Option<usize>, Option<usize>) {
+    let exact = overrides
+        .iter()
+        .position(|o| path_group_pattern_matches(&o.path, normalized));
+    let normalized_lower = normalized.to_lowercase();
+    let case_insensitive = overrides
+        .iter()
+        .position(|o| path_group_pattern_matches(&o.path.to_lowercase(), &normalized_lower));
+    (exact, case_insensitive)
 }
 
 /// Compares one `path_required_groups` pattern against an already-
@@ -210,6 +231,16 @@ mod tests {
             "/admin/%2568",
             "/admin/x#frag",
             "/admin/%zz",
+            // Backslashes and control characters, raw or encoded: some
+            // backends fold `\` to `/` or stop at a NUL.
+            "/admin\\secret",
+            "/admin%5csecret",
+            "/public/..\\admin/secret",
+            "/admin/secret%00",
+            "/admin/secret%00.png",
+            "/admin%09/secret",
+            "/admin/x%0a",
+            "/admin/x%7f",
             // Non-canonical even though it targets no override at all:
             // we can't know where the backend will route it.
             "/other//x",
@@ -246,9 +277,27 @@ mod tests {
 
     #[test]
     fn matching_path_required_group_case_insensitive_picking_a_different_entry_is_ambiguous() {
-        let overrides = overrides(&[("/Reports/*", "auditors"), ("/reports/*", "reporters")]);
+        // Reachable with a config that loads: `/reports/q1` matches the
+        // second entry exactly but the first ignoring case, and a
+        // case-insensitive backend might serve it as `/reports/Q1`. (The
+        // operator's own literal paths are never caught like this — e.g.
+        // `/Reports/*` next to `/reports/*` is rejected at load — but the
+        // runtime check doesn't rely on that.)
+        let reachable = overrides(&[("/reports/Q1", "auditors"), ("/reports/*", "reporters")]);
         assert_eq!(
-            matching_path_required_group(Some("/reports/q1"), &overrides),
+            matching_path_required_group(Some("/reports/q1"), &reachable),
+            PathGroupOverride::Ambiguous
+        );
+        assert_eq!(
+            matching_path_required_group(Some("/reports/Q1"), &reachable),
+            PathGroupOverride::Override("auditors")
+        );
+        // Defense in depth: a list config loading would refuse still fails
+        // closed here rather than picking either entry.
+        let rejected_at_load =
+            overrides(&[("/Reports/*", "auditors"), ("/reports/*", "reporters")]);
+        assert_eq!(
+            matching_path_required_group(Some("/reports/q1"), &rejected_at_load),
             PathGroupOverride::Ambiguous
         );
     }
