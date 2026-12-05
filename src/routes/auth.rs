@@ -30,8 +30,122 @@ use crate::state::AppState;
 use crate::templates::ErrorPage;
 
 const SESSION_COOKIE_NAME: &str = "authward_session";
-const FLOW_COOKIE_NAME: &str = "authward_flow";
+/// Flow cookie name over https. The `__Host-` prefix makes browsers refuse
+/// a cookie *whose name literally starts with `__Host-`* unless it is
+/// `Secure`, `Path=/` and has no `Domain` — so a sibling app on the same
+/// base domain can't plant one with `Domain=.example.com`. Without that
+/// guarantee an attacker could copy a valid flow cookie out of their own
+/// browser (it's opaque ciphertext, but nothing ties it to a browser),
+/// plant it on a victim, and send the victim to `/callback` with the
+/// attacker's `code`/`state`: login CSRF, signing the victim into the
+/// attacker's account.
+///
+/// The browser's check is on the name's literal bytes, but `cookie`'s
+/// `parse_encoded` (which `PrivateCookieJar` uses) percent-decodes cookie
+/// *names* too: a sibling can plant `%5F%5FHost-authward_flow` (or
+/// `__Host%2Dauthward_flow`, ...) domain-wide — no prefix rules apply to
+/// that name — and the jar would hand it back as `__Host-authward_flow`.
+/// So `callback` never reads the flow cookie from the jar; it goes through
+/// `literal_request_cookie`, which accepts only a pair whose name is
+/// byte-for-byte this constant and refuses outright if any other pair
+/// decodes to it. The prefix guarantee therefore holds exactly as far as
+/// the browser enforces it, and no further.
+const FLOW_COOKIE_NAME_SECURE: &str = "__Host-authward_flow";
+/// Flow cookie name for the plain-http (dev) case only, where a `__Host-`
+/// cookie can't be set at all (it requires `Secure`).
+const FLOW_COOKIE_NAME_INSECURE: &str = "authward_flow";
 const FLOW_COOKIE_MAX_AGE_MINUTES: i64 = 10;
+
+/// The flow cookie's name for this request: `__Host-authward_flow` whenever
+/// cookies are `Secure` (https), plain `authward_flow` only for plain http.
+/// Used both when setting the cookie (`start_authorization`) and when
+/// reading and removing it (`callback`), so a cookie under the other name —
+/// in particular a planted, domain-wide `authward_flow` on an https
+/// deployment — is simply never looked at. (Private-cookie encryption also
+/// binds the name, so a value can't be moved between names.)
+///
+/// Note what this does *not* cover: a plain-http request to the auth
+/// subdomain reads the unprefixed `authward_flow`, which any sibling app
+/// can plant. That's why plain http must be redirected to https in front
+/// of authward (Caddy does so by default; see docs/deployment.md) — the
+/// literal-name check in `callback` keeps the two names apart, but it
+/// can't make the unprefixed one unplantable.
+fn flow_cookie_name(headers: &HeaderMap) -> &'static str {
+    if cookies_should_be_secure(headers) {
+        FLOW_COOKIE_NAME_SECURE
+    } else {
+        FLOW_COOKIE_NAME_INSECURE
+    }
+}
+
+/// What `literal_request_cookie` found for one cookie name in the raw
+/// `Cookie` request header(s).
+#[derive(Debug)]
+enum LiteralCookie {
+    /// No pair is named exactly that.
+    Missing,
+    /// The name can't be trusted for this request: it appears literally
+    /// more than once, some *other* raw name percent-decodes to it, or the
+    /// one literal pair's value doesn't decode. The `&'static str` says
+    /// which, for the log line.
+    Refused(&'static str),
+    /// Exactly one pair is literally named that, with its value
+    /// percent-decoded the same way `Cookie::parse_encoded` (and so
+    /// `PrivateCookieJar`) decodes it — i.e. the inverse of the
+    /// `Cookie::encoded()` that axum-extra applies when setting a cookie.
+    /// Still encrypted: the caller decrypts it.
+    Found(Cookie<'static>),
+}
+
+/// Finds the cookie named *literally* `name` in the request's raw `Cookie`
+/// header(s), refusing if anything else in them could pass for it.
+///
+/// Why not just `PrivateCookieJar::get`: the jar is built with
+/// `Cookie::parse_encoded`, which percent-decodes cookie names as well as
+/// values, and keeps only the last cookie of each decoded name. Browsers
+/// apply the `__Host-` prefix rules to the name's literal bytes, so a
+/// sibling app can set `%5F%5FHost-authward_flow=<ciphertext>;
+/// Domain=.example.com` unhindered and the jar would decode the name and
+/// decrypt it as if it were the genuine, host-only `__Host-authward_flow`
+/// (see `FLOW_COOKIE_NAME_SECURE`). Here, a pair counts only if its name is
+/// byte-for-byte `name`; and since a planted look-alike next to a genuine
+/// cookie is itself a sign of tampering (and would otherwise be a coin
+/// toss over header order), any look-alike — a raw name that differs from
+/// `name` but decodes to it — refuses the whole lookup rather than being
+/// skipped. So does a second literal pair, which a browser never sends for
+/// one host-only `Path=/` cookie.
+///
+/// Splitting mirrors axum-extra's own `cookies_from_request`: every
+/// `Cookie` header line that is valid visible ASCII, split on `;`, name =
+/// everything before the first `=`, trimmed. Pairs the jar would drop
+/// (no `=`, empty name, invalid UTF-8 once decoded) can't alias anything
+/// and are ignored, except that a *literal* `name` pair that fails to
+/// decode is refused rather than silently treated as absent.
+fn literal_request_cookie(headers: &HeaderMap, name: &str) -> LiteralCookie {
+    let pairs = headers
+        .get_all(axum::http::header::COOKIE)
+        .into_iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'));
+
+    let mut found = None;
+    for pair in pairs {
+        let raw_name = pair.split_once('=').map_or(pair, |(raw_name, _)| raw_name);
+        if raw_name.trim() == name {
+            if found.is_some() {
+                return LiteralCookie::Refused("cookie name sent more than once");
+            }
+            match Cookie::parse_encoded(pair.to_owned()) {
+                Ok(cookie) => found = Some(cookie),
+                Err(_) => return LiteralCookie::Refused("cookie value failed to decode"),
+            }
+        } else if Cookie::parse_encoded(pair.to_owned()).is_ok_and(|decoded| decoded.name() == name)
+        {
+            return LiteralCookie::Refused("percent-encoded look-alike of the cookie name");
+        }
+    }
+    found.map_or(LiteralCookie::Missing, LiteralCookie::Found)
+}
 
 #[derive(Deserialize)]
 pub struct LoginParams {
@@ -413,7 +527,9 @@ async fn start_authorization(
         }
     };
 
-    let flow_cookie = Cookie::build((FLOW_COOKIE_NAME, flow_json))
+    // Host-only (no `Domain`), `Path=/` and — over https — `Secure`: all
+    // three are required by the `__Host-` prefix `flow_cookie_name` picks.
+    let flow_cookie = Cookie::build((flow_cookie_name(headers), flow_json))
         .path("/")
         .http_only(true)
         .secure(cookies_should_be_secure(headers))
@@ -435,14 +551,46 @@ pub async fn callback(
         return response;
     }
 
-    let Some(flow_cookie) = jar.get(FLOW_COOKIE_NAME) else {
+    // The flow cookie is decrypted from the one raw pair literally named
+    // `flow_cookie_name` — never from `jar.get`, which would also accept a
+    // percent-encoded look-alike name that browsers don't hold to the
+    // `__Host-` rules (see `literal_request_cookie`). A look-alike or
+    // duplicate gets the same "Login expired" as no cookie at all: the
+    // victim of a planting attempt just signs in again, and nothing in
+    // the response tells the attacker which check tripped.
+    let flow_cookie_name = flow_cookie_name(&headers);
+    let flow_cookie = match literal_request_cookie(&headers, flow_cookie_name) {
+        LiteralCookie::Found(raw) => {
+            let mut raw_jar = cookie::CookieJar::new();
+            raw_jar.add_original(raw);
+            raw_jar.private(&state.cookie_key).get(flow_cookie_name)
+        }
+        LiteralCookie::Missing => None,
+        LiteralCookie::Refused(reason) => {
+            tracing::warn!(
+                cookie = flow_cookie_name,
+                reason,
+                "callback flow cookie refused — possible planted cookie (login CSRF attempt)"
+            );
+            None
+        }
+    };
+    let Some(flow_cookie) = flow_cookie else {
         return error_page(
             StatusCode::BAD_REQUEST,
             "Login expired",
             "Your login session expired or was already used. Please try logging in again.",
         );
     };
-    let jar = jar.clone().remove(Cookie::from(FLOW_COOKIE_NAME));
+    // The removal must match the original's `Path` and, for a `__Host-`
+    // cookie, carry `Secure` — browsers ignore a `__Host-` Set-Cookie
+    // without it, which would leave the used flow cookie in place.
+    let jar = jar.clone().remove(
+        Cookie::build(flow_cookie_name)
+            .path("/")
+            .secure(cookies_should_be_secure(&headers))
+            .build(),
+    );
 
     let flow: FlowState = match serde_json::from_str(flow_cookie.value()) {
         Ok(flow) => flow,
@@ -769,10 +917,26 @@ pub async fn verify(
     // Group-membership authorization (Phase 4): no `required_group`
     // configured on this host means no check, any valid login passes. A
     // path matching `path_required_groups` overrides `required_group`
-    // entirely for this request rather than adding to it.
-    let effective_required_group =
-        crate::authz::matching_path_required_group(uri, &resolved_host.path_required_groups)
-            .or(resolved_host.required_group.as_deref());
+    // entirely for this request rather than adding to it. A request
+    // target that can't be safely matched against `path_required_groups`
+    // (non-canonical, or matching only case-insensitively) is denied
+    // outright rather than falling back to `required_group`, which may
+    // be unset or weaker than the override it might have dodged.
+    let effective_required_group = match crate::authz::matching_path_required_group(
+        uri,
+        &resolved_host.path_required_groups,
+    ) {
+        crate::authz::PathGroupOverride::Override(group) => Some(group),
+        crate::authz::PathGroupOverride::NoOverride => resolved_host.required_group.as_deref(),
+        crate::authz::PathGroupOverride::Ambiguous => {
+            tracing::info!(subject = %session.subject, host, uri, "denied: ambiguous path under path_required_groups");
+            return error_page(
+                StatusCode::FORBIDDEN,
+                "Not authorized",
+                "You're signed in, but you don't have access to this application.",
+            );
+        }
+    };
     if let Some(required_group) = effective_required_group
         && !crate::authz::has_required_group(
             &session.claims_json,
@@ -901,13 +1065,23 @@ async fn bearer_auth(
             // IdP's access tokens don't carry the group claim at all,
             // this fails closed (denies) rather than silently skipping
             // the check, consistent with the rest of this codebase. Same
-            // `path_required_groups` override as the cookie-session path.
+            // `path_required_groups` override as the cookie-session path,
+            // including denying a request target that can't be safely
+            // matched against it rather than falling back.
             let uri = headers.get("x-forwarded-uri").and_then(|v| v.to_str().ok());
-            let effective_required_group = crate::authz::matching_path_required_group(
+            let effective_required_group = match crate::authz::matching_path_required_group(
                 uri,
                 &resolved_host.path_required_groups,
-            )
-            .or(resolved_host.required_group.as_deref());
+            ) {
+                crate::authz::PathGroupOverride::Override(group) => Some(group),
+                crate::authz::PathGroupOverride::NoOverride => {
+                    resolved_host.required_group.as_deref()
+                }
+                crate::authz::PathGroupOverride::Ambiguous => {
+                    tracing::info!(host = ?resolved_host.host, uri, "bearer token denied: ambiguous path under path_required_groups");
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+            };
             if let Some(required_group) = effective_required_group
                 && !crate::authz::has_required_group(
                     &claims,
@@ -1315,4 +1489,132 @@ pub async fn logout(
 /// Logout support, or when `/logout` itself was reached without one.
 pub async fn logged_out() -> Response {
     error_page(StatusCode::OK, "Logged out", "You have been signed out.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cookie_headers(cookie_lines: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for line in cookie_lines {
+            headers.append(
+                axum::http::header::COOKIE,
+                HeaderValue::from_str(line).unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn found_value(outcome: LiteralCookie) -> String {
+        match outcome {
+            LiteralCookie::Found(cookie) => cookie.value().to_string(),
+            other => panic!("expected Found, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn literal_request_cookie_finds_the_literal_pair_among_others() {
+        let headers = cookie_headers(&["a=1; __Host-authward_flow=abc; b=2"]);
+        assert_eq!(
+            found_value(literal_request_cookie(&headers, FLOW_COOKIE_NAME_SECURE)),
+            "abc"
+        );
+        // Across several header lines too.
+        let headers = cookie_headers(&["a=1", "__Host-authward_flow=abc"]);
+        assert_eq!(
+            found_value(literal_request_cookie(&headers, FLOW_COOKIE_NAME_SECURE)),
+            "abc"
+        );
+    }
+
+    #[test]
+    fn literal_request_cookie_decodes_the_value_like_the_jar_does() {
+        // axum-extra sets cookies via `Cookie::encoded()`, so the value
+        // may arrive percent-encoded; it must come back decoded, exactly
+        // as `PrivateCookieJar` would have seen it.
+        let headers = cookie_headers(&["__Host-authward_flow=a%2Bb%3D"]);
+        assert_eq!(
+            found_value(literal_request_cookie(&headers, FLOW_COOKIE_NAME_SECURE)),
+            "a+b="
+        );
+    }
+
+    #[test]
+    fn literal_request_cookie_is_missing_without_a_literal_pair() {
+        for lines in [
+            &[][..],
+            &["a=1; b=2"][..],
+            // Only the unprefixed name: never a stand-in for the prefixed one.
+            &["authward_flow=abc"][..],
+            // Different case: not the same cookie name.
+            &["__host-authward_flow=abc"][..],
+        ] {
+            assert!(
+                matches!(
+                    literal_request_cookie(&cookie_headers(lines), FLOW_COOKIE_NAME_SECURE),
+                    LiteralCookie::Missing
+                ),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_request_cookie_refuses_encoded_look_alikes() {
+        for lines in [
+            // Alone ...
+            &["%5F%5FHost-authward_flow=evil"][..],
+            &["__Host%2Dauthward_flow=evil"][..],
+            &["_%5fHost-authward_flow=evil"][..],
+            // ... and next to a genuine cookie, in either order and on
+            // separate header lines.
+            &["__Host-authward_flow=good; %5F%5FHost-authward_flow=evil"][..],
+            &["%5F%5FHost-authward_flow=evil; __Host-authward_flow=good"][..],
+            &["__Host-authward_flow=good", "__Host%2Dauthward_flow=evil"][..],
+        ] {
+            assert!(
+                matches!(
+                    literal_request_cookie(&cookie_headers(lines), FLOW_COOKIE_NAME_SECURE),
+                    LiteralCookie::Refused(_)
+                ),
+                "{lines:?}"
+            );
+        }
+        // Same rule for the plain-http name.
+        assert!(matches!(
+            literal_request_cookie(
+                &cookie_headers(&["authward_flow=good; authward%5Fflow=evil"]),
+                FLOW_COOKIE_NAME_INSECURE
+            ),
+            LiteralCookie::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn literal_request_cookie_refuses_a_duplicated_literal_name() {
+        for lines in [
+            &["__Host-authward_flow=a; __Host-authward_flow=b"][..],
+            &["__Host-authward_flow=a", "__Host-authward_flow=b"][..],
+        ] {
+            assert!(
+                matches!(
+                    literal_request_cookie(&cookie_headers(lines), FLOW_COOKIE_NAME_SECURE),
+                    LiteralCookie::Refused(_)
+                ),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_request_cookie_ignores_unrelated_encoded_names() {
+        // Percent-encoded names that decode to something else are none of
+        // our business.
+        let headers = cookie_headers(&["x%5Fy=1; __Host-authward_flow=abc; %ZZ=2"]);
+        assert_eq!(
+            found_value(literal_request_cookie(&headers, FLOW_COOKIE_NAME_SECURE)),
+            "abc"
+        );
+    }
 }

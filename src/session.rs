@@ -87,13 +87,29 @@ pub async fn verify_session(
     // Checked before anything that touches the row: a cookie replayed from
     // elsewhere must not be able to clear, refresh or otherwise disturb the
     // real owner's session. The caller sees a plain invalid session.
+    //
+    // A bound session presented with an *unknown* address (no
+    // `X-Forwarded-For`, several values, or something that isn't an IP)
+    // fails closed exactly like a mismatch. Skipping the check instead
+    // would let anyone who can make the header multi-valued — e.g. by
+    // sending their own `X-Forwarded-For` through a proxy that appends to
+    // it — replay a stolen cookie with no binding enforced at all. Only
+    // sessions that were never bound (`client_ip` NULL: created while the
+    // address was unknown, or before this option existed) stay unchecked.
     if state.config.global.bind_session_to_client_ip
         && let Some(bound) = session.client_ip.as_deref()
-        && let Some(presented) = crate::ratelimit::bound_client_ip(headers)
-        && presented.to_string() != bound
     {
-        tracing::warn!(session_id = %log_id(session_id), bound_ip = bound, presented_ip = %presented, "session presented from a different client address than it was created from");
-        return VerifyOutcome::Invalid;
+        match crate::ratelimit::bound_client_ip(headers) {
+            Some(presented) if presented.to_string() == bound => {}
+            Some(presented) => {
+                tracing::warn!(session_id = %log_id(session_id), bound_ip = bound, presented_ip = %presented, "session presented from a different client address than it was created from");
+                return VerifyOutcome::Invalid;
+            }
+            None => {
+                tracing::warn!(session_id = %log_id(session_id), bound_ip = bound, "bound session presented without a single, valid X-Forwarded-For address; refusing it");
+                return VerifyOutcome::Invalid;
+            }
+        }
     }
     if session.is_past_max_age(state.config.global.session_max_age) {
         tracing::info!(session_id = %log_id(session_id), "session past its absolute max age; clearing");

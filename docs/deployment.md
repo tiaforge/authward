@@ -165,6 +165,32 @@ as the browser is concerned. authward's own state-changing routes
 sibling app can still *set* a cookie for the whole domain. Only put
 apps under one domain that you'd trust with each other's sessions.
 
+That's also why, over https, the short-lived login-flow cookie (PKCE
+verifier, `state`, `nonce`) is named `__Host-authward_flow`: browsers
+only accept a cookie whose name *literally* starts with `__Host-` if it
+is `Secure`, host-only and `Path=/`, so a sibling app can't plant its
+own flow cookie on the browser and finish a login into the attacker's
+account (login CSRF). The browser's check is on the name's literal
+bytes, so a sibling *can* still plant a look-alike such as
+`%5F%5FHost-authward_flow` domain-wide; authward's `/callback` therefore
+reads only a cookie whose name is byte-for-byte `__Host-authward_flow`,
+and refuses the login ("Login expired", plus a
+`"callback flow cookie refused — possible planted cookie"` warning in
+the log) if any other cookie name percent-decodes to it or the name is
+sent twice. Only plain-http requests (`X-Forwarded-Proto: http`, for
+local development) use the unprefixed `authward_flow`, and an https
+`/callback` never reads it. Logins that are in flight when you upgrade
+to a version with this change fail once with "Login expired"; signing
+in again works.
+
+The unprefixed name *can* be planted by a sibling app, so plain-http
+requests to the auth subdomain must never reach authward in production:
+redirect http to https in front of it. Caddy does this by default
+(automatic HTTPS redirects every `http://` request for a site it serves
+over https); if you've turned that off with `auto_https off` or
+`disable_redirects`, or put authward behind another proxy, add the
+redirect yourself.
+
 The same domain scoping means the browser sends `authward_session` to
 every app under the domain, and `forward_auth` passes the original
 request — cookie included — on to the backend. A backend that logs,
@@ -297,11 +323,19 @@ nothing is recorded or checked, and `Vary` is left as it was.
   `/verify`. It must hold **one** address and nothing else. A missing
   header, several values (`a, b`, or two header lines) or something that
   isn't an IP means the address is *unknown*: at login nothing is bound,
-  and at `/verify` the check is skipped. authward keeps working behind
-  proxies that don't send the header, just without protection.
+  so that session works without protection. At `/verify` an
+  unknown address is refused for a **bound** session, exactly like a
+  different address (401, logged at `warn`, session untouched): otherwise
+  anyone able to make the header multi-valued could replay a stolen
+  cookie with no check at all. Behind a proxy that doesn't send the
+  header, logins simply create unbound sessions; but if the proxy in
+  front of `/verify` stops sending it (or starts sending a chain) while
+  the one in front of login still does, every bound session is refused
+  there until the proxy is fixed.
 - Sessions created before this option existed, or while the address was
-  unknown, have no binding and are never bound later. The binding is set
-  at login only, never from `/verify`.
+  unknown, have no binding and are never bound later; for them the
+  address isn't checked at all. The binding is set at login only, never
+  from `/verify`.
 - IPv4-mapped IPv6 (`::ffff:192.0.2.1`) and IPv4 compare equal, as do
   differently written IPv6 forms.
 - Every device logs in separately, so one user has several sessions,
@@ -309,9 +343,9 @@ nothing is recorded or checked, and `Vary` is left as it was.
   moving between networks) has to sign in again.
 - **Your proxy must send a trustworthy, single-valued `X-Forwarded-For`.**
   A proxy that passes a client-supplied chain along defeats the check:
-  either the header has several values and nothing is enforced, or, if
-  the attacker's value is the only one, they can claim the victim's
-  address. Have the proxy overwrite the header with the address it saw
+  if the attacker's value is the only one, they can claim the victim's
+  address (and a header with several values makes every bound session
+  fail, including the owner's). Have the proxy overwrite the header with the address it saw
   (nginx: `proxy_set_header X-Forwarded-For $remote_addr;`; Caddy: set
   `trusted_proxies` correctly, and note that its `reverse_proxy` appends
   to a client-supplied header unless it isn't trusted). Do this for

@@ -19,30 +19,94 @@ pub fn has_required_group(claims_json: &Value, claim_name: &str, required_group:
     }
 }
 
+/// Outcome of looking up a request's `path_required_groups` override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathGroupOverride<'a> {
+    /// A `path_required_groups` entry matches: check ONLY this group
+    /// (it replaces the host's `required_group` for this request).
+    Override(&'a str),
+    /// No entry applies — check the host's own `required_group`, which
+    /// is itself optional (`None` = any valid login passes).
+    NoOverride,
+    /// The host has `path_required_groups` configured, but this request's
+    /// target can't be safely matched against them — callers must deny
+    /// (403), never fall back to the host's `required_group`.
+    Ambiguous,
+}
+
 /// Finds the first `path_required_groups` entry (in list order) whose
 /// path pattern matches `raw_target`, if any — the same path-matching
 /// rules as `bypass_paths` (exact match, or a trailing-`/*` prefix
-/// match).
+/// match), with one deliberate widening: a `/x/*` entry also matches
+/// bare `/x` (see `path_group_pattern_matches`).
 ///
-/// Returns `None` when `raw_target` is absent, fails the same
-/// conservative normalization `bypass_paths` uses (dot-segments, `//`,
-/// double-encoding, a fragment), or no entry matches. Unlike
-/// `bypass_paths`, `None` here is safe: it never means "skip the check,"
-/// only "no override for this request" — the caller still falls back to
-/// the host's own, always-present `required_group`. An ambiguous or
-/// non-canonical path therefore just narrows to the host's default
-/// check rather than being denied outright, which is fine because the
-/// alternative direction (treating it as a match when it might not be)
-/// is what would actually be unsafe.
+/// This must fail CLOSED, unlike a naive "no match → no override": the
+/// fallback is the host's `required_group`, which is optional and often
+/// unset (or a weaker group), so treating an unmatchable path as
+/// `NoOverride` would let any logged-in user reach `/admin//secret`,
+/// `/admin/./secret`, `/admin;x/secret` and the like, which most
+/// backends normalize to `/admin/secret` before routing. So, when (and
+/// only when) the host has at least one entry configured:
+///
+/// - an absent `raw_target`, or one that fails the same conservative
+///   normalization `bypass_paths` uses (dot-segments, `//`, `;`, double-
+///   encoding, a fragment), is `Ambiguous`;
+/// - so is a path whose case-insensitive match would pick a different
+///   entry than its exact match (including "some entry" vs "none"), e.g.
+///   `/ADMIN/secret` against `/admin/*` — backends with case-insensitive
+///   routing (Express's default) would serve it as `/admin/secret`.
+///
+/// A host with no `path_required_groups` always gets `NoOverride`,
+/// whatever the request target — exactly the pre-override behavior.
 pub fn matching_path_required_group<'a>(
     raw_target: Option<&str>,
     overrides: &'a [crate::config::PathRequiredGroup],
-) -> Option<&'a str> {
-    let normalized = crate::bypass::normalize_for_bypass_match(raw_target?)?;
-    overrides
+) -> PathGroupOverride<'a> {
+    if overrides.is_empty() {
+        return PathGroupOverride::NoOverride;
+    }
+    let Some(normalized) = raw_target.and_then(crate::bypass::normalize_for_bypass_match) else {
+        return PathGroupOverride::Ambiguous;
+    };
+
+    let exact = overrides
         .iter()
-        .find(|o| crate::bypass::path_matches(&o.path, &normalized))
-        .map(|o| o.required_group.as_str())
+        .position(|o| path_group_pattern_matches(&o.path, &normalized));
+    let normalized_lower = normalized.to_lowercase();
+    let case_insensitive = overrides
+        .iter()
+        .position(|o| path_group_pattern_matches(&o.path.to_lowercase(), &normalized_lower));
+
+    if exact != case_insensitive {
+        return PathGroupOverride::Ambiguous;
+    }
+    match exact {
+        Some(i) => PathGroupOverride::Override(overrides[i].required_group.as_str()),
+        None => PathGroupOverride::NoOverride,
+    }
+}
+
+/// Compares one `path_required_groups` pattern against an already-
+/// normalized request path: `bypass::path_matches`, plus a `/x/*` pattern
+/// also matching exactly `/x`.
+///
+/// For `bypass_paths` the trailing `/` of `/x/*` is a hard boundary —
+/// widening a bypass is never safe, and `/share` may well be a different
+/// (protected) page from what lives under `/share/`. Here the direction is
+/// reversed: not matching means falling back to the host's own
+/// `required_group`, which is optional and often weaker, so a host with
+/// `/admin/*` requiring `admins` would otherwise hand `/admin` itself —
+/// typically the admin index page, which many backends serve for both
+/// `/admin` and `/admin/` — to any logged-in user. The bare path is then
+/// checked against the entry's group alone, exactly like `/admin/` and
+/// everything under it already are. Only the exact base path is added:
+/// `/administrator` still doesn't match `/admin/*`. A bare `/*` already
+/// covers `/`, so it needs nothing extra.
+fn path_group_pattern_matches(pattern: &str, normalized: &str) -> bool {
+    crate::bypass::path_matches(pattern, normalized)
+        || pattern
+            .strip_suffix("/*")
+            .is_some_and(|base| !base.is_empty() && base == normalized)
 }
 
 #[cfg(test)]
@@ -106,7 +170,7 @@ mod tests {
         let overrides = overrides(&[("/admin/*", "admins")]);
         assert_eq!(
             matching_path_required_group(Some("/admin/dashboard"), &overrides),
-            Some("admins")
+            PathGroupOverride::Override("admins")
         );
     }
 
@@ -115,27 +179,132 @@ mod tests {
         let overrides = overrides(&[("/admin/*", "admins"), ("/admin/reports/*", "reporters")]);
         assert_eq!(
             matching_path_required_group(Some("/admin/reports/q1"), &overrides),
-            Some("admins"),
+            PathGroupOverride::Override("admins"),
             "the first matching entry in list order wins, even if a later one is more specific"
         );
     }
 
     #[test]
-    fn matching_path_required_group_no_match_returns_none() {
+    fn matching_path_required_group_no_match_returns_no_override() {
         let overrides = overrides(&[("/admin/*", "admins")]);
         assert_eq!(
             matching_path_required_group(Some("/public"), &overrides),
-            None
+            PathGroupOverride::NoOverride
+        );
+        assert_eq!(
+            matching_path_required_group(Some("/public?x=/admin/y"), &overrides),
+            PathGroupOverride::NoOverride
         );
     }
 
     #[test]
-    fn matching_path_required_group_ambiguous_input_returns_none() {
+    fn matching_path_required_group_non_canonical_input_is_ambiguous() {
+        let overrides = overrides(&[("/admin/*", "admins")]);
+        for target in [
+            "/admin/../admin/x",
+            "/admin//secret",
+            "/admin/./secret",
+            "//admin/secret",
+            "/admin;x/secret",
+            "/public/..;/admin/secret",
+            "/admin/%2568",
+            "/admin/x#frag",
+            "/admin/%zz",
+            // Non-canonical even though it targets no override at all:
+            // we can't know where the backend will route it.
+            "/other//x",
+        ] {
+            assert_eq!(
+                matching_path_required_group(Some(target), &overrides),
+                PathGroupOverride::Ambiguous,
+                "{target}"
+            );
+        }
+        assert_eq!(
+            matching_path_required_group(None, &overrides),
+            PathGroupOverride::Ambiguous
+        );
+    }
+
+    #[test]
+    fn matching_path_required_group_case_only_match_is_ambiguous() {
         let overrides = overrides(&[("/admin/*", "admins")]);
         assert_eq!(
-            matching_path_required_group(Some("/admin/../admin/x"), &overrides),
-            None
+            matching_path_required_group(Some("/ADMIN/secret"), &overrides),
+            PathGroupOverride::Ambiguous
         );
-        assert_eq!(matching_path_required_group(None, &overrides), None);
+        assert_eq!(
+            matching_path_required_group(Some("/Admin/secret"), &overrides),
+            PathGroupOverride::Ambiguous
+        );
+        // An exact match that a case-insensitive match agrees with is fine.
+        assert_eq!(
+            matching_path_required_group(Some("/admin/Secret"), &overrides),
+            PathGroupOverride::Override("admins")
+        );
+    }
+
+    #[test]
+    fn matching_path_required_group_case_insensitive_picking_a_different_entry_is_ambiguous() {
+        let overrides = overrides(&[("/Reports/*", "auditors"), ("/reports/*", "reporters")]);
+        assert_eq!(
+            matching_path_required_group(Some("/reports/q1"), &overrides),
+            PathGroupOverride::Ambiguous
+        );
+    }
+
+    #[test]
+    fn matching_path_required_group_wildcard_also_covers_the_bare_base_path() {
+        let admin = overrides(&[("/admin/*", "admins")]);
+        for target in ["/admin", "/admin?x=1", "/admin/", "/admin/x"] {
+            assert_eq!(
+                matching_path_required_group(Some(target), &admin),
+                PathGroupOverride::Override("admins"),
+                "{target}"
+            );
+        }
+        // Only the exact base path, not anything sharing its prefix.
+        for target in ["/administrator", "/admin-old", "/adm"] {
+            assert_eq!(
+                matching_path_required_group(Some(target), &admin),
+                PathGroupOverride::NoOverride,
+                "{target}"
+            );
+        }
+        // Both passes agree on the bare path, so only a case-only match
+        // of it is ambiguous.
+        assert_eq!(
+            matching_path_required_group(Some("/ADMIN"), &admin),
+            PathGroupOverride::Ambiguous
+        );
+        // Nested entries: the bare path of a later, more specific entry
+        // still goes to the first match in list order.
+        let nested = overrides(&[("/reports/*", "reporters"), ("/*", "users")]);
+        assert_eq!(
+            matching_path_required_group(Some("/reports"), &nested),
+            PathGroupOverride::Override("reporters")
+        );
+        assert_eq!(
+            matching_path_required_group(Some("/"), &nested),
+            PathGroupOverride::Override("users")
+        );
+    }
+
+    #[test]
+    fn path_group_wildcard_widening_does_not_touch_bypass_matching() {
+        assert!(path_group_pattern_matches("/admin/*", "/admin"));
+        assert!(!crate::bypass::path_matches("/admin/*", "/admin"));
+        assert!(!path_group_pattern_matches("/admin", "/admin/"));
+        assert!(path_group_pattern_matches("/*", "/"));
+    }
+
+    #[test]
+    fn matching_path_required_group_empty_overrides_never_ambiguous() {
+        for target in [None, Some("/admin//x"), Some("/a;b"), Some("/ADMIN")] {
+            assert_eq!(
+                matching_path_required_group(target, &[]),
+                PathGroupOverride::NoOverride
+            );
+        }
     }
 }

@@ -1914,6 +1914,153 @@ async fn path_required_group_override_replaces_host_level_check() {
 }
 
 #[tokio::test]
+async fn path_required_group_wildcard_also_covers_its_bare_base_path() {
+    let (idp_base_url, _refresh_grant_count, _refresh_tokens) =
+        spawn_mock_idp(Duration::from_secs(3600)).await;
+    let db_dir = tempfile::tempdir().unwrap();
+
+    let mut cfg = base_config(&db_dir.path().join("sessions.db"));
+    add_domain(&mut cfg, "test.local", "auth.test.local", &idp_base_url);
+    // No host-level required_group: if `/admin` slipped past `/admin/*`,
+    // any valid login would reach the admin index page.
+    let mut app_host = resolved_host("app.test.local", "test.local");
+    app_host.path_required_groups = vec![config::PathRequiredGroup {
+        path: "/admin/*".to_string(),
+        required_group: "admins".to_string(),
+    }];
+    cfg.hosts.insert("app.test.local".to_string(), app_host);
+    let (app, _state) = spawn_app_with_config(cfg).await;
+
+    let idp_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let mut user_only = Browser::new();
+    login_as_with_groups(
+        &app,
+        &idp_client,
+        &mut user_only,
+        "user-only",
+        "users",
+        "https://app.test.local/",
+    )
+    .await;
+    for uri in ["/admin", "/admin?tab=users", "/admin/"] {
+        assert_eq!(
+            user_only
+                .get_verify_for_uri(&app, "app.test.local", uri)
+                .await
+                .status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "{uri} must be covered by /admin/*"
+        );
+    }
+    assert_eq!(
+        user_only
+            .get_verify_for_uri(&app, "app.test.local", "/administrator")
+            .await
+            .status(),
+        reqwest::StatusCode::OK,
+        "/admin/* covers only the bare /admin, not every path sharing its prefix"
+    );
+
+    let mut admin = Browser::new();
+    login_as_with_groups(
+        &app,
+        &idp_client,
+        &mut admin,
+        "admin",
+        "admins",
+        "https://app.test.local/",
+    )
+    .await;
+    assert_eq!(
+        admin
+            .get_verify_for_uri(&app, "app.test.local", "/admin")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn path_required_group_denies_non_canonical_or_case_variant_paths_instead_of_falling_back() {
+    let (idp_base_url, _refresh_grant_count, _refresh_tokens) =
+        spawn_mock_idp(Duration::from_secs(3600)).await;
+    let db_dir = tempfile::tempdir().unwrap();
+
+    let mut cfg = base_config(&db_dir.path().join("sessions.db"));
+    add_domain(&mut cfg, "test.local", "auth.test.local", &idp_base_url);
+    // No host-level required_group: falling back to it on an unmatchable
+    // path would mean "any valid login passes" — the fail-open this
+    // guards against.
+    let mut app_host = resolved_host("app.test.local", "test.local");
+    app_host.path_required_groups = vec![config::PathRequiredGroup {
+        path: "/admin/*".to_string(),
+        required_group: "admins".to_string(),
+    }];
+    cfg.hosts.insert("app.test.local".to_string(), app_host);
+    let (app, _state) = spawn_app_with_config(cfg).await;
+
+    let idp_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let mut user_only = Browser::new();
+    login_as_with_groups(
+        &app,
+        &idp_client,
+        &mut user_only,
+        "user-only",
+        "users",
+        "https://app.test.local/",
+    )
+    .await;
+
+    // Each of these is served as /admin/secret by some common backend
+    // (path normalization, servlet `;params`, case-insensitive routing).
+    for uri in [
+        "/admin//secret",
+        "/admin/./secret",
+        "//admin/secret",
+        "/admin;x/secret",
+        "/ADMIN/secret",
+    ] {
+        assert_eq!(
+            user_only
+                .get_verify_for_uri(&app, "app.test.local", uri)
+                .await
+                .status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "{uri} must be denied, not fall back to the (unset) host-level required_group"
+        );
+    }
+
+    // A missing X-Forwarded-Uri can't be matched against the overrides
+    // either.
+    assert_eq!(
+        user_only
+            .get(&app, "app.test.local", "/verify")
+            .await
+            .status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "a missing X-Forwarded-Uri must be denied on a host with path_required_groups"
+    );
+
+    // Clean paths outside /admin/* still pass with no host-level group.
+    assert_eq!(
+        user_only
+            .get_verify_for_uri(&app, "app.test.local", "/other")
+            .await
+            .status(),
+        reqwest::StatusCode::OK,
+        "a clean path outside /admin/* must still pass"
+    );
+}
+
+#[tokio::test]
 async fn bypass_path_wins_over_path_required_group_override() {
     let (idp_base_url, _count, _tokens) = spawn_mock_idp(Duration::from_secs(3600)).await;
     let db_dir = tempfile::tempdir().unwrap();
@@ -2098,6 +2245,66 @@ async fn bearer_token_grants_access_for_matching_resource_and_scope() {
         raw_verify_bearer(&app, "api.test.local", &token).await,
         reqwest::StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn bearer_token_is_denied_on_an_ambiguous_path_under_path_required_groups() {
+    let (idp_base_url, _count, _tokens, hmac_key) =
+        spawn_mock_idp_full(Duration::from_secs(3600), Duration::ZERO, true).await;
+    let db_dir = tempfile::tempdir().unwrap();
+    let mut cfg = base_config(&db_dir.path().join("sessions.db"));
+    add_domain(&mut cfg, "test.local", "auth.test.local", &idp_base_url);
+    let mut host = api_host("https://api.test.local/", None);
+    host.path_required_groups = vec![config::PathRequiredGroup {
+        path: "/admin/*".to_string(),
+        required_group: "admins".to_string(),
+    }];
+    cfg.hosts.insert("api.test.local".to_string(), host);
+    let (app, _state) = spawn_app_with_config(cfg).await;
+
+    // A token that *is* in the override's group, so only the path's
+    // ambiguity can be what denies it below.
+    let now = Utc::now();
+    let token = sign_hs256(
+        &hmac_key.lock().unwrap(),
+        r#"{"alg":"HS256"}"#,
+        &serde_json::json!({
+            "iss": idp_base_url,
+            "aud": "https://api.test.local/",
+            "sub": "test-user",
+            "groups": ["admins"],
+            "iat": now.timestamp(),
+            "exp": now.timestamp() + 3600,
+        }),
+    );
+    let verify = |uri: &'static str| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            reqwest::Client::new()
+                .get(format!("{app}/verify"))
+                .header("host", "api.test.local")
+                .header("x-forwarded-uri", uri)
+                .header("x-auth-token", token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    assert_eq!(verify("/admin/x").await, reqwest::StatusCode::OK);
+    assert_eq!(verify("/other").await, reqwest::StatusCode::OK);
+    // Served as /admin/x by many backends, but can't be safely matched
+    // against the overrides: deny, never fall back to the (unset)
+    // host-level required_group.
+    for uri in ["/admin//x", "/admin/./x", "/ADMIN/x"] {
+        assert_eq!(
+            verify(uri).await,
+            reqwest::StatusCode::FORBIDDEN,
+            "{uri} must be denied for a bearer token too"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2871,6 +3078,153 @@ async fn refresh_returning_a_different_subject_clears_the_session() {
             .status(),
         reqwest::StatusCode::UNAUTHORIZED,
         "a refreshed id_token whose sub differs from the session's must end the session (OIDC Core 12.2)"
+    );
+}
+
+/// Every `Set-Cookie` line in `resp` whose cookie name is exactly `name`.
+fn set_cookie_lines(resp: &reqwest::Response, name: &str) -> Vec<String> {
+    resp.headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .filter(|line| line.split_once('=').is_some_and(|(n, _)| n.trim() == name))
+        .collect()
+}
+
+/// Starts a login on `auth.test.local` with the given `X-Forwarded-Proto`
+/// and drives the mock IdP, returning the `/login` response's flow-cookie
+/// `Set-Cookie` lines (under `cookie_name`) plus the IdP's `code` and
+/// `state` — everything an attacker would harvest from their own browser.
+async fn start_flow(
+    app: &str,
+    idp: &reqwest::Client,
+    proto: &str,
+    cookie_name: &str,
+) -> (String, String, String) {
+    let resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("{app}/login?rd=https%3A%2F%2Fapp.test.local%2F"))
+        .header("host", "auth.test.local")
+        .header("x-forwarded-proto", proto)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::SEE_OTHER);
+    let lines = set_cookie_lines(&resp, cookie_name);
+    assert_eq!(lines.len(), 1, "expected one {cookie_name} cookie");
+    let line = lines[0].clone();
+    let mut authorize_url = url::Url::parse(&location(&resp)).unwrap();
+    authorize_url
+        .query_pairs_mut()
+        .append_pair("login_hint", "mallory");
+    let callback_location = location(&follow_real_redirect(idp, authorize_url.as_str()).await);
+    (
+        line,
+        query_param(&callback_location, "code"),
+        query_param(&callback_location, "state"),
+    )
+}
+
+async fn https_callback(app: &str, cookie: &str, code: &str, state: &str) -> reqwest::Response {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("{app}/callback?code={code}&state={state}"))
+        .header("host", "auth.test.local")
+        .header("x-forwarded-proto", "https")
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn https_flow_cookie_is_host_prefixed_and_the_plain_name_is_not_accepted() {
+    let (idp_base_url, _count, _tokens) = spawn_mock_idp(Duration::from_secs(3600)).await;
+    let db_dir = tempfile::tempdir().unwrap();
+    let (app, _state) = spawn_app(&idp_base_url, &db_dir.path().join("sessions.db")).await;
+    let idp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Over https the flow cookie carries the `__Host-` prefix and the
+    // attributes it demands, so no sibling app can plant one.
+    let (line, code, state) = start_flow(&app, &idp, "https", "__Host-authward_flow").await;
+    let attrs: Vec<String> = line
+        .split(';')
+        .skip(1)
+        .map(|a| a.trim().to_ascii_lowercase())
+        .collect();
+    assert!(attrs.iter().any(|a| a == "secure"), "{line}");
+    assert!(attrs.iter().any(|a| a == "path=/"), "{line}");
+    assert!(!attrs.iter().any(|a| a.starts_with("domain")), "{line}");
+    let value = line.split(';').next().unwrap().split_once('=').unwrap().1;
+
+    // An `authward_flow` cookie — what a sibling app on the base domain
+    // can still plant with `Domain=.test.local` — is never read on an
+    // https callback: neither one minted by a plain-http login (a valid
+    // ciphertext under that name) ...
+    let (plain_line, plain_code, plain_state) =
+        start_flow(&app, &idp, "http", "authward_flow").await;
+    let plain_pair = plain_line.split(';').next().unwrap();
+    for (cookie, code, state) in [
+        (plain_pair.to_string(), &plain_code, &plain_state),
+        // ... nor the https cookie's own value renamed.
+        (format!("authward_flow={value}"), &code, &state),
+    ] {
+        let resp = https_callback(&app, &cookie, code, state).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{cookie}");
+        assert!(set_cookie_lines(&resp, "authward_session").is_empty());
+    }
+
+    // Nor is the https cookie's own value under a percent-encoded
+    // look-alike of `__Host-authward_flow`. Browsers apply the `__Host-`
+    // rules to the literal name only, so a sibling app *can* plant these
+    // domain-wide — and the cookie crate decodes names, so a plain
+    // `PrivateCookieJar::get` would read each as the genuine cookie. With
+    // the matching code/state, accepting one would complete a login CSRF.
+    // A look-alike next to the genuine cookie is refused too (whichever
+    // order the browser sends them in), as is the literal name twice.
+    for cookie in [
+        format!("%5F%5FHost-authward_flow={value}"),
+        format!("__Host%2Dauthward_flow={value}"),
+        format!("_%5fHost-authward_flow={value}"),
+        format!("__Host-authward_flow={value}; %5F%5FHost-authward_flow={value}"),
+        format!("__Host%2Dauthward_flow={value}; __Host-authward_flow={value}"),
+        format!("__Host-authward_flow={value}; __Host-authward_flow={value}"),
+    ] {
+        let resp = https_callback(&app, &cookie, &code, &state).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{cookie}");
+        assert!(set_cookie_lines(&resp, "authward_session").is_empty());
+    }
+
+    // The genuine `__Host-` cookie still completes the login, and its
+    // removal carries `Secure` and `Path=/` (browsers ignore a `__Host-`
+    // Set-Cookie without them, leaving the used flow cookie behind).
+    let resp = https_callback(
+        &app,
+        &format!("__Host-authward_flow={value}"),
+        &code,
+        &state,
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::SEE_OTHER);
+    assert_eq!(set_cookie_lines(&resp, "authward_session").len(), 1);
+    let removal = set_cookie_lines(&resp, "__Host-authward_flow");
+    assert_eq!(removal.len(), 1);
+    let removal_attrs: Vec<String> = removal[0]
+        .split(';')
+        .map(|a| a.trim().to_ascii_lowercase())
+        .collect();
+    assert!(removal_attrs.iter().any(|a| a == "secure"), "{removal:?}");
+    assert!(removal_attrs.iter().any(|a| a == "path=/"), "{removal:?}");
+    assert!(
+        removal_attrs.iter().any(|a| a == "max-age=0"),
+        "{removal:?}"
     );
 }
 
@@ -4083,9 +4437,43 @@ async fn bound_session_works_from_its_address_and_is_refused_elsewhere() {
 }
 
 #[tokio::test]
-async fn unknown_request_addresses_behave_as_before() {
-    let (app, _state, idp, _dir) = bound_app(|_| {}).await;
+async fn a_bound_session_with_an_unknown_request_address_is_refused() {
+    let (app, state, idp, _dir) = bound_app(|_| {}).await;
     let alice = login_from(&app, &idp, &["203.0.113.7"]).await;
+    // Every way of making the address unknown fails closed for a bound
+    // session — including a chain that ends (or starts) with the owner's
+    // own address, which is what a proxy appending to a client-supplied
+    // header would produce.
+    for xff in [
+        &[][..],
+        &["garbage"],
+        &["198.51.100.9, 203.0.113.7"],
+        &["203.0.113.7, 198.51.100.9"],
+        &["198.51.100.9", "203.0.113.7"],
+        &["203.0.113.7", "203.0.113.7"],
+        &[""],
+    ] {
+        assert_eq!(
+            verify_from(&app, &alice, xff, "GET").await.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{xff:?}"
+        );
+    }
+    // Refusing it leaves the owner's session and binding untouched.
+    assert_eq!(stored_ip(&state).await.as_deref(), Some("203.0.113.7"));
+    assert_eq!(
+        verify_from(&app, &alice, &["203.0.113.7"], "GET")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn an_unbound_session_ignores_unknown_request_addresses() {
+    let (app, state, idp, _dir) = bound_app(|_| {}).await;
+    let alice = login_from(&app, &idp, &[]).await;
+    assert_eq!(stored_ip(&state).await, None);
     for xff in [
         &[][..],
         &["garbage"],
@@ -4093,6 +4481,22 @@ async fn unknown_request_addresses_behave_as_before() {
         &["198.51.100.9", "198.51.100.10"],
         &[""],
     ] {
+        assert_eq!(
+            verify_from(&app, &alice, xff, "GET").await.status(),
+            reqwest::StatusCode::OK,
+            "{xff:?}"
+        );
+    }
+
+    // With the feature off, even a bound session ignores unknown addresses.
+    let (app, state, idp, _dir) =
+        bound_app(|cfg| cfg.global.bind_session_to_client_ip = false).await;
+    let alice = login_from(&app, &idp, &["203.0.113.7"]).await;
+    sqlx::query("UPDATE sessions SET client_ip = '203.0.113.7'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    for xff in [&[][..], &["garbage"], &["198.51.100.9, 203.0.113.7"]] {
         assert_eq!(
             verify_from(&app, &alice, xff, "GET").await.status(),
             reqwest::StatusCode::OK,
