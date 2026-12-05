@@ -167,13 +167,29 @@ apps under one domain that you'd trust with each other's sessions.
 
 That's also why, over https, the short-lived login-flow cookie (PKCE
 verifier, `state`, `nonce`) is named `__Host-authward_flow`: browsers
-only accept a cookie with that prefix if it is `Secure`, host-only and
-`Path=/`, so a sibling app can't plant its own flow cookie on the
-browser and finish a login into the attacker's account (login CSRF).
-Only plain-http requests (`X-Forwarded-Proto: http`, for local
-development) use the unprefixed `authward_flow`, and an https `/callback`
-never reads it. Logins that are in flight when you upgrade to a version
-with this change fail once with "Login expired"; signing in again works.
+only accept a cookie whose name *literally* starts with `__Host-` if it
+is `Secure`, host-only and `Path=/`, so a sibling app can't plant its
+own flow cookie on the browser and finish a login into the attacker's
+account (login CSRF). The browser's check is on the name's literal
+bytes, so a sibling *can* still plant a look-alike such as
+`%5F%5FHost-authward_flow` domain-wide; authward's `/callback` therefore
+reads only a cookie whose name is byte-for-byte `__Host-authward_flow`,
+and refuses the login ("Login expired", plus a
+`"callback flow cookie refused — possible planted cookie"` warning in
+the log) if any other cookie name percent-decodes to it or the name is
+sent twice. Only plain-http requests (`X-Forwarded-Proto: http`, for
+local development) use the unprefixed `authward_flow`, and an https
+`/callback` never reads it. Logins that are in flight when you upgrade
+to a version with this change fail once with "Login expired"; signing
+in again works.
+
+The unprefixed name *can* be planted by a sibling app, so plain-http
+requests to the auth subdomain must never reach authward in production:
+redirect http to https in front of it. Caddy does this by default
+(automatic HTTPS redirects every `http://` request for a site it serves
+over https); if you've turned that off with `auto_https off` or
+`disable_redirects`, or put authward behind another proxy, add the
+redirect yourself.
 
 The same domain scoping means the browser sends `authward_session` to
 every app under the domain, and `forward_auth` passes the original

@@ -2248,6 +2248,66 @@ async fn bearer_token_grants_access_for_matching_resource_and_scope() {
 }
 
 #[tokio::test]
+async fn bearer_token_is_denied_on_an_ambiguous_path_under_path_required_groups() {
+    let (idp_base_url, _count, _tokens, hmac_key) =
+        spawn_mock_idp_full(Duration::from_secs(3600), Duration::ZERO, true).await;
+    let db_dir = tempfile::tempdir().unwrap();
+    let mut cfg = base_config(&db_dir.path().join("sessions.db"));
+    add_domain(&mut cfg, "test.local", "auth.test.local", &idp_base_url);
+    let mut host = api_host("https://api.test.local/", None);
+    host.path_required_groups = vec![config::PathRequiredGroup {
+        path: "/admin/*".to_string(),
+        required_group: "admins".to_string(),
+    }];
+    cfg.hosts.insert("api.test.local".to_string(), host);
+    let (app, _state) = spawn_app_with_config(cfg).await;
+
+    // A token that *is* in the override's group, so only the path's
+    // ambiguity can be what denies it below.
+    let now = Utc::now();
+    let token = sign_hs256(
+        &hmac_key.lock().unwrap(),
+        r#"{"alg":"HS256"}"#,
+        &serde_json::json!({
+            "iss": idp_base_url,
+            "aud": "https://api.test.local/",
+            "sub": "test-user",
+            "groups": ["admins"],
+            "iat": now.timestamp(),
+            "exp": now.timestamp() + 3600,
+        }),
+    );
+    let verify = |uri: &'static str| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            reqwest::Client::new()
+                .get(format!("{app}/verify"))
+                .header("host", "api.test.local")
+                .header("x-forwarded-uri", uri)
+                .header("x-auth-token", token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    assert_eq!(verify("/admin/x").await, reqwest::StatusCode::OK);
+    assert_eq!(verify("/other").await, reqwest::StatusCode::OK);
+    // Served as /admin/x by many backends, but can't be safely matched
+    // against the overrides: deny, never fall back to the (unset)
+    // host-level required_group.
+    for uri in ["/admin//x", "/admin/./x", "/ADMIN/x"] {
+        assert_eq!(
+            verify(uri).await,
+            reqwest::StatusCode::FORBIDDEN,
+            "{uri} must be denied for a bearer token too"
+        );
+    }
+}
+
+#[tokio::test]
 async fn bearer_token_is_tried_when_the_session_cookie_is_stale_and_scheme_is_case_insensitive() {
     // A script running on a machine whose browser once logged in sends a
     // session cookie that may no longer be valid alongside its bearer
@@ -3117,6 +3177,27 @@ async fn https_flow_cookie_is_host_prefixed_and_the_plain_name_is_not_accepted()
         (format!("authward_flow={value}"), &code, &state),
     ] {
         let resp = https_callback(&app, &cookie, code, state).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{cookie}");
+        assert!(set_cookie_lines(&resp, "authward_session").is_empty());
+    }
+
+    // Nor is the https cookie's own value under a percent-encoded
+    // look-alike of `__Host-authward_flow`. Browsers apply the `__Host-`
+    // rules to the literal name only, so a sibling app *can* plant these
+    // domain-wide — and the cookie crate decodes names, so a plain
+    // `PrivateCookieJar::get` would read each as the genuine cookie. With
+    // the matching code/state, accepting one would complete a login CSRF.
+    // A look-alike next to the genuine cookie is refused too (whichever
+    // order the browser sends them in), as is the literal name twice.
+    for cookie in [
+        format!("%5F%5FHost-authward_flow={value}"),
+        format!("__Host%2Dauthward_flow={value}"),
+        format!("_%5fHost-authward_flow={value}"),
+        format!("__Host-authward_flow={value}; %5F%5FHost-authward_flow={value}"),
+        format!("__Host%2Dauthward_flow={value}; __Host-authward_flow={value}"),
+        format!("__Host-authward_flow={value}; __Host-authward_flow={value}"),
+    ] {
+        let resp = https_callback(&app, &cookie, &code, &state).await;
         assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST, "{cookie}");
         assert!(set_cookie_lines(&resp, "authward_session").is_empty());
     }
