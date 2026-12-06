@@ -76,6 +76,10 @@ struct MockIdp {
     /// many concurrent requests observe the same expired session.
     refresh_grant_count: Arc<AtomicUsize>,
     access_token_ttl: Duration,
+    /// Lifetime of the tokens a refresh_token grant issues; the same as
+    /// `access_token_ttl` unless a test needs a refreshed session to stay
+    /// fresh for longer than the initial one.
+    refreshed_token_ttl: Duration,
     /// Artificial delay applied to refresh-token-grant requests only, to
     /// give tests a window in which a refresh is provably in-flight.
     refresh_delay: Duration,
@@ -177,6 +181,7 @@ async fn authorize(
 
 fn issue_tokens(
     idp: &MockIdp,
+    ttl: Duration,
     identity: PendingAuth,
     nonce: Option<String>,
     refresh_token: String,
@@ -188,7 +193,7 @@ fn issue_tokens(
     // not through any typed claims struct, so there's no mismatch.
     use base64::Engine;
     let now = Utc::now();
-    let exp = now + ChronoDuration::from_std(idp.access_token_ttl).unwrap();
+    let exp = now + ChronoDuration::from_std(ttl).unwrap();
     let mut payload = serde_json::json!({
         "iss": idp.base_url,
         "aud": [CLIENT_ID],
@@ -238,7 +243,7 @@ fn issue_tokens(
         CoreTokenType::Bearer,
         IdTokenFields::new(Some(id_token), EmptyExtraTokenFields {}),
     );
-    response.set_expires_in(Some(&idp.access_token_ttl));
+    response.set_expires_in(Some(&ttl));
     response.set_refresh_token(Some(RefreshToken::new(refresh_token)));
     response
 }
@@ -255,7 +260,14 @@ async fn token(State(idp): State<MockIdp>, Form(params): Form<TokenParams>) -> R
                 .expect("mock IdP received a code it never issued");
             let nonce = pending.nonce.clone();
             let refresh_token = authward::crypto::random_hex(16);
-            Json(issue_tokens(&idp, pending, Some(nonce), refresh_token)).into_response()
+            Json(issue_tokens(
+                &idp,
+                idp.access_token_ttl,
+                pending,
+                Some(nonce),
+                refresh_token,
+            ))
+            .into_response()
         }
         "refresh_token" => {
             idp.refresh_grant_count.fetch_add(1, Ordering::SeqCst);
@@ -275,7 +287,14 @@ async fn token(State(idp): State<MockIdp>, Form(params): Form<TokenParams>) -> R
                     .into_response();
             };
             let new_refresh_token = authward::crypto::random_hex(16);
-            Json(issue_tokens(&idp, identity, None, new_refresh_token)).into_response()
+            Json(issue_tokens(
+                &idp,
+                idp.refreshed_token_ttl,
+                identity,
+                None,
+                new_refresh_token,
+            ))
+            .into_response()
         }
         other => (
             StatusCode::BAD_REQUEST,
@@ -292,19 +311,31 @@ async fn spawn_mock_idp(
     Arc<AtomicUsize>,
     Arc<Mutex<HashMap<String, PendingAuth>>>,
 ) {
-    spawn_mock_idp_with_refresh_delay(access_token_ttl, Duration::ZERO).await
+    let (base_url, refresh_grant_count, refresh_tokens, _hmac_key) =
+        spawn_mock_idp_full(access_token_ttl, Duration::ZERO, true).await;
+    (base_url, refresh_grant_count, refresh_tokens)
 }
 
-async fn spawn_mock_idp_with_refresh_delay(
+/// `spawn_mock_idp` whose refresh_token grants take `refresh_delay` to
+/// answer and issue tokens that live for `refreshed_token_ttl`.
+async fn spawn_mock_idp_with_slow_refresh(
     access_token_ttl: Duration,
     refresh_delay: Duration,
+    refreshed_token_ttl: Duration,
 ) -> (
     String,
     Arc<AtomicUsize>,
     Arc<Mutex<HashMap<String, PendingAuth>>>,
 ) {
-    let (base_url, refresh_grant_count, refresh_tokens, _hmac_key) =
-        spawn_mock_idp_full(access_token_ttl, refresh_delay, true).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (base_url, refresh_grant_count, refresh_tokens, _hmac_key) = spawn_mock_idp_with(
+        listener,
+        access_token_ttl,
+        refreshed_token_ttl,
+        refresh_delay,
+        true,
+    )
+    .await;
     (base_url, refresh_grant_count, refresh_tokens)
 }
 
@@ -346,6 +377,28 @@ async fn spawn_mock_idp_on(
     Arc<Mutex<HashMap<String, PendingAuth>>>,
     Arc<Mutex<CoreHmacKey>>,
 ) {
+    spawn_mock_idp_with(
+        listener,
+        access_token_ttl,
+        access_token_ttl,
+        refresh_delay,
+        supports_end_session,
+    )
+    .await
+}
+
+async fn spawn_mock_idp_with(
+    listener: tokio::net::TcpListener,
+    access_token_ttl: Duration,
+    refreshed_token_ttl: Duration,
+    refresh_delay: Duration,
+    supports_end_session: bool,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<Mutex<HashMap<String, PendingAuth>>>,
+    Arc<Mutex<CoreHmacKey>>,
+) {
     let base_url = format!("http://{}", listener.local_addr().unwrap());
 
     let refresh_grant_count = Arc::new(AtomicUsize::new(0));
@@ -359,6 +412,7 @@ async fn spawn_mock_idp_on(
         refresh_tokens: Arc::new(Mutex::new(HashMap::new())),
         refresh_grant_count: refresh_grant_count.clone(),
         access_token_ttl,
+        refreshed_token_ttl,
         refresh_delay,
         supports_end_session,
     };
@@ -1248,8 +1302,14 @@ async fn reaper_deletes_a_session_past_max_age_even_with_a_refresh_token() {
 async fn reaper_does_not_delete_a_session_mid_refresh() {
     let ttl = Duration::from_secs(1);
     let refresh_delay = Duration::from_millis(3000);
+    // The refreshed session must still be fresh when it is checked again
+    // after the reaper, however slow the machine: with the 1s `ttl` here
+    // too, a loaded CI runner could take longer than that between the
+    // refresh and the final /verify, which would then (correctly) refresh
+    // a second time and fail the count below.
+    let refreshed_ttl = Duration::from_secs(300);
     let (idp_base_url, refresh_grant_count, _refresh_tokens) =
-        spawn_mock_idp_with_refresh_delay(ttl, refresh_delay).await;
+        spawn_mock_idp_with_slow_refresh(ttl, refresh_delay, refreshed_ttl).await;
     let db_dir = tempfile::tempdir().unwrap();
     let (app, state) = spawn_app(&idp_base_url, &db_dir.path().join("sessions.db")).await;
     let idp_client = reqwest::Client::builder()
