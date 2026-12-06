@@ -9,7 +9,10 @@ fn svg(body: &'static str) -> Response {
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("image/svg+xml")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("image/svg+xml"),
+            ),
             (
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=31536000, immutable"),
@@ -44,9 +47,13 @@ pub async fn mark_light() -> impl IntoResponse {
 }
 
 pub async fn wordmark_dark() -> impl IntoResponse {
-    svg(include_str!("../../assets/brand/authward-wordmark-dark.svg"))
+    svg(include_str!(
+        "../../assets/brand/authward-wordmark-dark.svg"
+    ))
 }
 
 pub async fn wordmark_light() -> impl IntoResponse {
-    svg(include_str!("../../assets/brand/authward-wordmark-light.svg"))
+    svg(include_str!(
+        "../../assets/brand/authward-wordmark-light.svg"
+    ))
 }

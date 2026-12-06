@@ -1,0 +1,242 @@
+# Releases authward: Actions → Release → Run workflow (on main) → the
+# version, such as 0.2.0 (0.2.0-rc.1 for a pre-release). See
+# docs/releasing.md.
+#
+#   1. prepare: if Cargo.toml is not at that version yet, sets it (and
+#      Cargo.lock), commits "Release <version>" and pushes the commit to a
+#      branch of its own, release/v<version>. Already at it, the release is
+#      main's current commit as it is.
+#   2. ci: the whole CI workflow on that commit.
+#   3. build: the release binaries for x86_64 and aarch64 Linux, built on
+#      Debian bookworm so they run there and on every newer distribution.
+#   4. publish: only once both passed, tags the commit v<version>, makes the
+#      GitHub release with the archives and SHA256SUMS, and (when there was
+#      a release commit) moves main to it.
+#   5. cleanup: deletes release/v<version>, whatever happened.
+#
+# A run that fails before publish leaves nothing behind but that branch,
+# which cleanup removes: fix the problem and run it again with the same
+# version.
+#
+# Actions are pinned to commit hashes (public repository; see ci.yml).
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to release, such as 0.2.0 (0.2.0-rc.1 for a pre-release)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.commit.outputs.sha }}
+      branch: ${{ steps.commit.outputs.branch }}
+    steps:
+      - if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run the Release workflow on main, not ${GITHUB_REF#refs/heads/}"
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Version
+        id: version
+        env:
+          INPUT: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${INPUT#v}
+          # semver, as Cargo requires: 1.0.0-beta.1, not 1.0-beta1
+          if ! [[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$INPUT is not a version such as 0.2.0 or 0.2.0-rc.1"
+            exit 1
+          fi
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "::error::$tag already exists"
+            exit 1
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::a release $tag already exists"
+            exit 1
+          fi
+          { echo "version=$version"; echo "tag=$tag"; } >> "$GITHUB_OUTPUT"
+
+      - name: Release commit
+        id: commit
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          current=$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ "$current" = "$VERSION" ]; then
+            echo "Cargo.toml is at $VERSION already: releasing main as it is"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sed -i '/^\[package\]/,/^\[/ s/^version = ".*"$/version = "'"$VERSION"'"/' Cargo.toml
+          # authward's own entry in Cargo.lock: the line after its name
+          sed -i '/^name = "authward"$/{n;s/^version = ".*"$/version = "'"$VERSION"'"/}' Cargo.lock
+          git diff
+          [ "$(git diff --numstat | wc -l)" = 2 ] || { echo "::error::expected Cargo.toml and Cargo.lock to change"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "Release $VERSION"
+          branch="release/$TAG"
+          # --force: the branch of an earlier run of this version that cleanup did not reach
+          git push --force origin "HEAD:refs/heads/$branch"
+          { echo "sha=$(git rev-parse HEAD)"; echo "branch=$branch"; } >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+
+  build:
+    needs: prepare
+    name: build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    # Debian bookworm: binaries linked against its glibc run there and on
+    # every newer distribution.
+    container: docker.io/library/rust:1-slim-bookworm
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: cargo build --release
+        run: |
+          cargo build --release --locked
+          out=$(target/release/authward --version)
+          echo "$out"
+          [ "$out" = "authward $VERSION" ] || { echo "::error::expected \"authward $VERSION\""; exit 1; }
+
+      # The binary with what it takes to set it up: the docs, the example
+      # config and the reference Caddyfile.
+      - name: Archive
+        run: |
+          name="authward-$VERSION-$ARCH-linux"
+          mkdir -p "$name" upload
+          cp target/release/authward LICENSE.md README.md "$name/"
+          cp -r docs examples deploy "$name/"
+          tar -czf "upload/$name.tar.gz" --owner=0 --group=0 "$name"
+          tar -tzvf "upload/$name.tar.gz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: authward-${{ matrix.arch }}
+          path: upload/
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, ci, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      BRANCH: ${{ needs.prepare.outputs.branch }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: authward-*
+          path: upload
+          merge-multiple: true
+
+      - name: SHA256SUMS
+        run: |
+          cd upload
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$BRANCH" ]; then git fetch -q origin "refs/heads/$BRANCH"; fi
+          # A re-run after the tag was pushed: fine if it names the same commit
+          if git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null; then
+            [ "$(git rev-parse "$TAG^{commit}")" = "$SHA" ] || { echo "::error::$TAG exists on another commit"; exit 1; }
+          else
+            git tag -a "$TAG" -m "authward $VERSION" "$SHA"
+            git push origin "refs/tags/$TAG"
+          fi
+
+      - name: GitHub release
+        run: |
+          flags=()
+          case $VERSION in *-*) flags+=(--prerelease) ;; esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" upload/* --clobber
+          else
+            gh release create "$TAG" upload/* --verify-tag --title "authward $VERSION" --generate-notes "${flags[@]}"
+          fi
+
+      - name: main to the release commit
+        if: needs.prepare.outputs.branch != ''
+        run: |
+          if git merge-base --is-ancestor HEAD "$SHA"; then
+            git push origin "$SHA:refs/heads/main"
+          else
+            # main moved on while the release ran: merge the release commit into it
+            git merge --no-ff -m "Merge release $TAG" "$SHA"
+            git push origin HEAD:refs/heads/main
+          fi
+
+  # Whatever happened: the release branch goes. The tag, once made, holds the commit
+  cleanup:
+    needs: [prepare, publish]
+    if: always() && needs.prepare.outputs.branch != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env:
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+        run: |
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            git push origin --delete "$BRANCH"
+          else
+            echo "$BRANCH is gone already"
+          fi

@@ -42,6 +42,10 @@ rationale and locked-in decisions this implementation follows, and
 cargo build --release
 ```
 
+Prebuilt x86_64 and aarch64 Linux binaries are on the
+[releases page](https://github.com/tiaforge/authward/releases); see
+[`docs/releasing.md`](docs/releasing.md) for how they are made.
+
 ## Testing
 
 ```sh
