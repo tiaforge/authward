@@ -1,6 +1,6 @@
-# Formatting, clippy and the whole test suite on every branch push and pull
-# request. The Release workflow also calls this on the commit it is about to
-# tag, so nothing is released that has not passed it.
+# Formatting, clippy, cargo audit and the whole test suite on every branch
+# push and pull request. The Release workflow also calls this on the commit
+# it is about to tag, so nothing is released that has not passed it.
 #
 # The suite's two real-proxy tests run here for real rather than skipping:
 # tests/caddy_integration.rs against the Caddy version deploy/Caddyfile was
@@ -61,6 +61,26 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --all-targets --locked -- -D warnings
+
+  # Known advisories against Cargo.lock. .cargo/audit.toml lists the ones
+  # accepted, each with its reason; any other fails here, on whatever push
+  # comes first after it is published. Unmaintained crates only warn.
+  # rust-cache keeps the installed cargo-audit between runs.
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: cargo audit
+        run: |
+          cargo install cargo-audit --locked --version 0.23.0
+          cargo audit --deny unsound --deny yanked
 
   test:
     name: test (${{ matrix.arch }})

@@ -1,0 +1,28 @@
+# What `cargo audit` (the audit job in .github/workflows/ci.yml) lets pass.
+# Every entry says why it is not reachable here and what would remove it.
+# An advisory not listed fails the job: fix it, or add it here with a reason.
+
+[advisories]
+ignore = [
+    # rsa: timing side channel in private-key operations (Marvin), no fixed
+    # release in the 0.9 line that openidconnect 4 requires. authward only
+    # verifies the identity provider's RS256 signatures (ID tokens, and API
+    # tokens against its JWKS), with public keys; it holds no RSA private key
+    # and openidconnect refuses encrypted ID tokens. Goes when openidconnect
+    # moves to rsa 0.10.
+    "RUSTSEC-2023-0071",
+    # crypto-bigint 0.5: operations meant to be constant-time could branch on
+    # secret values. It comes in through elliptic-curve 0.13 (p256, p384),
+    # which openidconnect 4 uses to verify ES256/ES384 signatures: arithmetic
+    # on public keys and public signatures only, as authward never signs with
+    # an EC key. The fix is in crypto-bigint 0.7; goes when openidconnect
+    # moves to the RustCrypto releases built on it.
+    "RUSTSEC-2026-0387",
+    # curve25519-dalek 4.1.3 (through ed25519-dalek, openidconnect's EdDSA
+    # verification): wrong results from the AVX-512 backend, which 4.x only
+    # selects when compiled with nightly. CI and the release build with
+    # stable, which uses the serial or AVX2 backend; and the worst case for
+    # verification is a valid signature refused, which fails closed. The fix
+    # is in 5.1; goes when openidconnect moves to ed25519-dalek 3.
+    "RUSTSEC-2026-0620",
+]

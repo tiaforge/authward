@@ -5,9 +5,11 @@ GitHub Actions runs the checks and publishes releases.
 ## What runs where
 
 - **Every branch push and pull request** (`.github/workflows/ci.yml`):
-  `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo test` on
-  x86_64 and aarch64. The two real-proxy tests run for real there, not
-  skipped: `tests/caddy_integration.rs` against the Caddy version
+  `cargo fmt --check`, `cargo clippy -D warnings`, `cargo audit` (which
+  fails on any advisory against `Cargo.lock` that `.cargo/audit.toml` does
+  not list with its reason), and `cargo test` on x86_64 and aarch64. The
+  two real-proxy tests run for real there, not skipped:
+  `tests/caddy_integration.rs` against the Caddy version
   `deploy/Caddyfile` was verified with (downloaded and checked against
   Caddy's published checksums), and `tests/nginx_cache_integration.rs`
   against Ubuntu's nginx.
