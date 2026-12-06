@@ -4449,12 +4449,16 @@ async fn verify_varies_on_uri_and_method_when_the_host_has_path_rules() {
 
 // ---- session binding to the client address ----------------------------
 
-/// Everything observable about a response, for byte-for-byte comparison.
+/// Everything observable about a response but its `Date`, for
+/// byte-for-byte comparison.
 async fn snapshot(resp: reqwest::Response) -> (u16, Vec<(String, Vec<u8>)>, Vec<u8>) {
     let status = resp.status().as_u16();
     let mut headers: Vec<_> = resp
         .headers()
         .iter()
+        // `date` is the server's clock, not the answer: two otherwise
+        // identical responses differ in it across a second boundary.
+        .filter(|(k, _)| *k != reqwest::header::DATE)
         .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
         .collect();
     headers.sort();
